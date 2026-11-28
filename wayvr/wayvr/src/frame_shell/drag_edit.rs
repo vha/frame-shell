@@ -5,12 +5,15 @@ use std::{
 
 use glam::{Affine3A, Vec2, Vec3A};
 use wayvr_ipc::{
-    frame::ShellMessage,
+    frame::{ShellMessage, is_virtual_surface},
     virtual_panel::{MAX_SIZE, MIN_SIZE, Sizing, normalized_size},
 };
+use wgui::i18n::Translation;
+use wlx_common::overlays::ToastTopic;
 
 use crate::{
     frame_host,
+    overlays::toast::{Toast, ToastId},
     state::AppState,
     windowing::{
         OverlayID,
@@ -20,6 +23,7 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const RESIZE_PIXELS_PER_SCALE_STEP: f32 = 48.0;
 
 pub(crate) struct Drag {
     owner: u64,
@@ -29,6 +33,7 @@ pub(crate) struct Drag {
     original: Affine3A,
     orbit: Orbit,
     resize: Option<Resize>,
+    hint: ToastId,
     updated: Instant,
 }
 
@@ -132,21 +137,32 @@ pub fn begin<T: Default>(
         .as_ref()
         .filter(|state| state.alpha > 0.05 && state.grabbable)
         .ok_or("Show the movable panel before dragging it.")?;
+    let original = state.transform;
+    config.pause_movement = true;
+    let hint = Toast::new(
+        ToastTopic::System,
+        Some(Translation::from_raw_text("Panel controls")),
+        Translation::from_raw_text(
+            "Adjust the outlined panel\n\
+             Left-drag to move · Right-drag to resize\n\
+             Scroll for depth · Shift + scroll to zoom\n\
+             Release or pause scrolling to apply\n\
+             Ctrl for finer control · Esc to cancel",
+        ),
+    )
+    .with_timeout(5.0)
+    .submit(app);
     app.panel_drag = Some(Drag {
         owner,
         source,
         surface,
         overlay,
-        original: state.transform,
-        orbit: Orbit::new(app.input_state.hmd.translation, state.transform.translation),
+        original,
+        orbit: Orbit::new(app.input_state.hmd.translation, original.translation),
         resize: None,
+        hint,
         updated: Instant::now(),
     });
-    config.pause_movement = true;
-    super::toast(
-        app,
-        "Left-drag to move. Right-drag to resize. Escape cancels.".into(),
-    );
     Ok(())
 }
 
@@ -186,12 +202,7 @@ pub fn motion<T: Default>(
         if translation != [0.0; 3] {
             transform.translation = drag.orbit.move_by(translation);
         }
-        let mut scale = scalar_scale(transform);
-        if scale > f32::EPSILON && scale_steps != 0.0 {
-            let target = (scale * 1.1_f32.powf(scale_steps)).clamp(0.1, 20.0);
-            transform.matrix3 = transform.matrix3.mul_scalar(target / scale);
-            scale = target;
-        }
+        let scale = scale_by_steps(transform, scale_steps);
         realign(
             transform,
             &app.input_state.hmd,
@@ -203,7 +214,12 @@ pub fn motion<T: Default>(
     Ok(())
 }
 
-pub fn resize(app: &mut AppState, owner: u64, delta: [f32; 2]) -> Result<(), String> {
+pub fn resize<T>(
+    app: &mut AppState,
+    overlays: &mut OverlayWindowManager<T>,
+    owner: u64,
+    delta: [f32; 2],
+) -> Result<(), String> {
     let drag = app
         .panel_drag
         .as_mut()
@@ -211,6 +227,26 @@ pub fn resize(app: &mut AppState, owner: u64, delta: [f32; 2]) -> Result<(), Str
         .ok_or("This connection does not own a panel drag.")?;
     if delta.iter().any(|value| !value.is_finite()) {
         return Err("Invalid panel resize motion.".into());
+    }
+    if !is_virtual_surface(drag.surface) {
+        let overlay = overlays
+            .mut_by_id(drag.overlay)
+            .ok_or("The monitor panel has closed.")?;
+        let state = overlay
+            .config
+            .active_state
+            .as_mut()
+            .filter(|state| state.alpha > 0.05)
+            .ok_or("The monitor panel is no longer visible.")?;
+        // Right/down enlarges the monitor in VR, keeping the streamed aspect ratio.
+        let steps =
+            delta[0] / RESIZE_PIXELS_PER_SCALE_STEP + delta[1] / RESIZE_PIXELS_PER_SCALE_STEP;
+        if steps != 0.0 {
+            scale_by_steps(&mut state.transform, steps);
+            overlay.config.dirty = true;
+        }
+        drag.updated = Instant::now();
+        return Ok(());
     }
     if drag.resize.is_none() {
         let state = frame_host::virtual_state(drag.source)
@@ -231,25 +267,45 @@ pub fn resize(app: &mut AppState, owner: u64, delta: [f32; 2]) -> Result<(), Str
     Ok(())
 }
 
-pub fn resize_preview<T>(
+fn scale_by_steps(transform: &mut Affine3A, steps: f32) -> f32 {
+    let mut scale = scalar_scale(transform);
+    if scale > f32::EPSILON && steps != 0.0 {
+        let target = (scale * 1.1_f32.powf(steps)).clamp(0.1, 20.0);
+        transform.matrix3 = transform.matrix3.mul_scalar(target / scale);
+        scale = target;
+    }
+    scale
+}
+
+pub fn outline<T>(
     app: &AppState,
-    overlays: &OverlayWindowManager<T>,
+    overlays: &mut OverlayWindowManager<T>,
 ) -> Option<(Affine3A, Vec2)> {
     let drag = app.panel_drag.as_ref()?;
-    let resize = drag.resize.as_ref()?;
-    let [width, height] = resize.proposal()?;
-    let (_, overlay) = overlays.iter().find(|(id, _)| *id == drag.overlay)?;
+    let overlay = overlays.mut_by_id(drag.overlay)?;
     let state = overlay
         .config
         .active_state
         .as_ref()
         .filter(|state| state.alpha > 0.05)?;
     let pose = overlay.config.surface_transform(state.transform);
-    let density = pose.x_axis.length() / resize.original[0].max(resize.original[1]).max(1) as f32;
+    let (extent, reference) = match drag.resize.as_ref() {
+        Some(resize) => (
+            resize.proposal().unwrap_or(resize.original),
+            resize.original,
+        ),
+        None => {
+            let extent = overlay.frame_meta()?.extent;
+            (extent, extent)
+        }
+    };
+    let density = pose.x_axis.length() / reference[0].max(reference[1]).max(1) as f32;
     // Put the outline just in front of the stream to avoid z-fighting.
     let mut pose = pose;
     pose.translation += pose.z_axis.normalize_or_zero() * 0.01;
-    Some((pose, Vec2::new(width as f32, height as f32) * density))
+    let [width, height] = extent;
+    let dimensions = Vec2::new(width as f32, height as f32) * density;
+    Some((pose, dimensions + Vec2::splat(0.012)))
 }
 
 pub fn finish<T: Default>(
@@ -290,6 +346,7 @@ fn end<T>(app: &mut AppState, overlays: &mut OverlayWindowManager<T>, commit: bo
     let Some(drag) = app.panel_drag.take() else {
         return;
     };
+    Toast::expire_now(app, drag.hint);
     if let Some(overlay) = overlays.mut_by_id(drag.overlay) {
         overlay.config.pause_movement = false;
         if commit && let Some(state) = &mut overlay.config.active_state {
@@ -312,6 +369,8 @@ pub fn expire<T: Default>(app: &mut AppState, overlays: &mut OverlayWindowManage
         drag.updated.elapsed() >= TIMEOUT
             || !app.ipc_server.has_connection(drag.owner)
             || !frame_host::is_connected(drag.source)
+            || (!is_virtual_surface(drag.surface)
+                && !super::surfaces().contains_key(&super::surface_key(drag.source, drag.surface)))
             || overlays.mut_by_id(drag.overlay).is_none_or(|o| {
                 o.config
                     .active_state
@@ -326,6 +385,21 @@ pub fn expire<T: Default>(app: &mut AppState, overlays: &mut OverlayWindowManage
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Quat, Vec3};
+
+    #[test]
+    fn monitor_resize_preserves_pose_and_aspect_and_can_reverse_at_a_limit() {
+        let original = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_y(0.4),
+            Vec3::new(0.5, 1.0, -2.0),
+        );
+        let mut transform = original;
+        assert_eq!(scale_by_steps(&mut transform, 1_000.0), 20.0);
+        assert!(transform.matrix3.abs_diff_eq(original.matrix3 * 10.0, 1e-5));
+        assert_eq!(transform.translation, original.translation);
+        assert!(scale_by_steps(&mut transform, -1.0) < 20.0);
+    }
 
     #[test]
     fn resize_keeps_even_dimensions_and_can_reverse_at_a_limit() {

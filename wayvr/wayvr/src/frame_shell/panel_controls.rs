@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use glam::Vec3A;
 use wayvr_ipc::{
-    frame::{ShellMessage, VirtualTargetKind},
+    frame::{ShellMessage, VirtualTargetKind, is_virtual_surface},
     virtual_panel::{
         Action, Direction, HostPanels, Panel, Request, Response, SIZE_REQUIREMENTS, Target,
         valid_size,
@@ -16,7 +16,7 @@ use crate::{
     windowing::{OverlaySelector, manager::OverlayWindowManager},
 };
 
-use super::{EMBEDDED, layout_changed, virtual_overlay_name};
+use super::{EMBEDDED, layout_changed, surface_key, surfaces, virtual_overlay_name};
 
 pub(crate) fn handle_request<T: Default>(
     app: &mut AppState,
@@ -33,15 +33,13 @@ pub(crate) fn handle_request<T: Default>(
                 .ipc_server
                 .remote_source(connection)
                 .ok_or("Select a connected PC's panel in the picker first.")?;
-            let surface = frame_host::virtual_state(source)
-                .and_then(|state| {
-                    state
-                        .panels
-                        .into_iter()
-                        .find(|panel| panel.output_name == output)
+            let surface = surfaces()
+                .iter()
+                .find_map(|(&key, panel)| {
+                    ((key >> 32) as u32 == source && panel.registered && panel.connector == output)
+                        .then_some(key as u32)
                 })
-                .map(|panel| panel.surface)
-                .ok_or("No virtual panel under the cursor. Select a panel in the picker first.")?;
+                .ok_or("No shared monitor or virtual panel under the cursor.")?;
             Request::BeginDrag { source, surface }
         }
         other => other,
@@ -56,7 +54,7 @@ pub(crate) fn handle_request<T: Default>(
             return Ok(Response::Accepted);
         }
         Request::DragResize { delta } => {
-            super::drag_edit::resize(app, connection, delta)?;
+            super::drag_edit::resize(app, overlays, connection, delta)?;
             return Ok(Response::Accepted);
         }
         Request::EndDrag { commit } => {
@@ -70,6 +68,18 @@ pub(crate) fn handle_request<T: Default>(
             }
             return frame_host::send(source, &ShellMessage::VirtualDetach(gesture.clone()))
                 .then_some(Response::Accepted).ok_or_else(|| "The PC disconnected.".into());
+        }
+        Request::BeginDrag { source, surface } if !is_virtual_surface(surface) => {
+            let name = surfaces()
+                .get(&surface_key(source, surface))
+                .filter(|panel| panel.registered)
+                .map(|panel| panel.name.clone())
+                .ok_or("That monitor is no longer being shared.")?;
+            let id = overlays
+                .lookup(&name)
+                .ok_or("The monitor has not appeared in the headset yet.")?;
+            super::drag_edit::begin(app, overlays, id, source, surface, connection)?;
+            return Ok(Response::Accepted);
         }
         Request::BeginDrag { source, .. } => source,
         Request::Refresh { source }

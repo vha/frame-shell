@@ -362,7 +362,7 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for Capture {
     }
 }
 
-pub fn run(output: &str, gain: f64, sender: &Sender<Request>) -> Result<bool> {
+pub fn run(output: &str, gain: f64, sender: &Sender<Request>, begin: Request) -> Result<bool> {
     let conn = Connection::connect_to_env().context("Connect to the PC's Wayland session")?;
     let (globals, mut queue) = registry_queue_init::<Capture>(&conn)?;
     let qh = queue.handle();
@@ -429,11 +429,34 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>) -> Result<bool> {
     let mut last_send = Instant::now();
     let start = last_send;
     let mut last_activity = start;
-    loop {
+    let mut begin = Some(begin);
+    let mut cancelled = false;
+    let commit = loop {
         conn.flush()?;
         queue.dispatch_pending(&mut state)?;
         if sender.is_closed() {
-            return Ok(false);
+            break false;
+        }
+        if state.keyboard_focus
+            && state.pointer_enter.is_some()
+            && state.cancel.is_none()
+            && state.completed != Some(false)
+            && let Some(request) = begin.take()
+        {
+            if sender.send_blocking(request).is_err() {
+                break false;
+            }
+            last_activity = Instant::now();
+        }
+        // Cancel the headset edit immediately, but keep the PC surface until the held button is released.
+        if begin.is_none() && state.cancel.is_some() && !cancelled {
+            if sender
+                .send_blocking(Request::EndDrag { commit: false })
+                .is_err()
+            {
+                break false;
+            }
+            cancelled = true;
         }
         if state.pending != [0.0; 3] || state.scale_steps != 0.0 {
             last_activity = Instant::now();
@@ -448,12 +471,13 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>) -> Result<bool> {
         if state
             .cancel
             .is_some_and(|time| time.elapsed() >= Duration::from_secs(2))
-            || (state.lock.is_none() && start.elapsed() > Duration::from_secs(10))
+            || (state.lock.is_none() && last_activity.elapsed() > Duration::from_secs(10))
             || last_activity.elapsed() > Duration::from_secs(30)
         {
-            return Ok(false);
+            break false;
         }
-        if state.cancel.is_none()
+        if begin.is_none()
+            && state.cancel.is_none()
             && state.completed != Some(false)
             && (state.completed.is_some() || last_send.elapsed() >= Duration::from_millis(16))
         {
@@ -473,12 +497,14 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>) -> Result<bool> {
                         scale_steps: scale.clamp(-6.0, 6.0) as f32,
                     }
                 };
-                let _ = sender.send_blocking(request);
+                if sender.send_blocking(request).is_err() {
+                    break false;
+                }
                 last_send = Instant::now();
             }
         }
         if let Some(commit) = state.completed {
-            return Ok(commit);
+            break commit && begin.is_none();
         }
         let Some(read) = queue.prepare_read() else {
             continue;
@@ -497,7 +523,18 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>) -> Result<bool> {
                 return Err(err.into());
             }
         }
+    };
+    if let Some(lock) = state.lock.take() {
+        lock.destroy();
     }
+    if let Some(viewport) = state.viewport.take() {
+        viewport.destroy();
+    }
+    state.layer.take().unwrap().destroy();
+    state.surface.take().unwrap().destroy();
+    // Let the compositor process teardown before the next shortcut takes focus.
+    queue.roundtrip(&mut state)?;
+    Ok(commit)
 }
 
 #[cfg(test)]
@@ -537,6 +574,30 @@ mod tests {
         let mut state = Capture::default();
         queue.roundtrip(&mut state).unwrap();
         let output = std::env::var("FRAME_TEST_NESTED_DRAG").unwrap();
+        let start_capture = || {
+            let (tx, rx) = smol::channel::unbounded();
+            let output = output.clone();
+            let capture = thread::spawn(move || {
+                let begin = Request::BeginDragAtOutput {
+                    output: output.clone(),
+                };
+                run(&output, 0.0015, &tx, begin)
+            });
+            (capture, rx)
+        };
+        let receive = |rx: &smol::channel::Receiver<Request>| {
+            smol::block_on(smol::future::race(
+                async {
+                    rx.recv()
+                        .await
+                        .expect("capture closed before sending input")
+                },
+                async {
+                    smol::Timer::after(Duration::from_secs(2)).await;
+                    panic!("capture did not send input");
+                },
+            ))
+        };
 
         let buttons = |button, down| {
             use wl_pointer::ButtonState;
@@ -558,18 +619,8 @@ mod tests {
             .into_iter()
             .flat_map(|button| [(button, false), (button, true)])
         {
-            let (tx, rx) = smol::channel::unbounded();
-            let output = output.clone();
-            let capture = thread::spawn(move || run(&output, 0.0015, &tx));
-            smol::block_on(smol::future::race(
-                async {
-                    rx.recv().await.expect("capture closed before arming");
-                },
-                async {
-                    smol::Timer::after(Duration::from_secs(2)).await;
-                    panic!("capture did not arm");
-                },
-            ));
+            let (capture, rx) = start_capture();
+            assert!(matches!(receive(&rx), Request::BeginDragAtOutput { .. }));
             buttons(button, true);
             thread::sleep(Duration::from_millis(100));
             // Move farther than the distance from the center of the nested
@@ -589,10 +640,17 @@ mod tests {
                         .unwrap()
                         .success()
                 );
-                thread::sleep(Duration::from_millis(80));
+                loop {
+                    if matches!(receive(&rx), Request::EndDrag { commit: false }) {
+                        break;
+                    }
+                }
             }
             buttons(button, false);
             assert_eq!(capture.join().unwrap().unwrap(), !cancel);
+            if cancel {
+                continue;
+            }
             let [dx, dy] =
                 std::iter::from_fn(|| rx.try_recv().ok()).fold([0.0, 0.0], |[x, y], request| {
                     match request {
@@ -615,26 +673,15 @@ mod tests {
         }
 
         for cancel in [false, true] {
-            let (tx, rx) = smol::channel::unbounded();
-            let output = output.clone();
-            let capture = thread::spawn(move || run(&output, 0.0015, &tx));
-            let receive = || {
-                smol::block_on(smol::future::race(
-                    async { rx.recv().await.expect("capture closed early") },
-                    async {
-                        smol::Timer::after(Duration::from_secs(2)).await;
-                        panic!("capture did not send motion");
-                    },
-                ))
-            };
-            receive(); // Wait for the armed capture's first heartbeat.
+            let (capture, rx) = start_capture();
+            assert!(matches!(receive(&rx), Request::BeginDragAtOutput { .. }));
             pointer.axis(100, wl_pointer::Axis::VerticalScroll, -15.0);
             pointer.frame();
             conn.flush().unwrap();
             let Request::DragMotion {
                 translation: [0.0, 0.0, depth],
                 scale_steps,
-            } = receive()
+            } = receive(&rx)
             else {
                 panic!("wheel did not produce panel motion");
             };

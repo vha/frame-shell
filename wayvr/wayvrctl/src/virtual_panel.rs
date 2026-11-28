@@ -3,7 +3,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -365,6 +365,26 @@ async fn drag(state: &mut WayVRClientState, explicit: Option<(u32, u32)>, gain: 
         (0.0001..=0.01).contains(&gain),
         "Drag gain must be between 0.0001 and 0.01."
     );
+    // Keep the next shortcut from taking Wayland focus before EndDrag is acknowledged.
+    let runtime = env::var_os("XDG_RUNTIME_DIR").context("No Wayland session runtime directory.")?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(runtime).join("frame-shell-panel-drag.lock"))?;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                smol::Timer::after(Duration::from_millis(15)).await;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("Panel controls are already active. Release the drag or press Esc.");
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     let output = smol::unblock(output_under_cursor).await?;
     let begin = match explicit {
         Some((source, surface)) => Request::BeginDrag { source, surface },
@@ -372,21 +392,26 @@ async fn drag(state: &mut WayVRClientState, explicit: Option<(u32, u32)>, gain: 
             output: output.clone(),
         },
     };
-    accept(state, begin).await?;
-
     let (tx, rx) = smol::channel::bounded(4);
-    let capture = smol::spawn(smol::unblock(move || capture_drag::run(&output, gain, &tx)));
+    let capture = smol::spawn(smol::unblock(move || capture_drag::run(&output, gain, &tx, begin)));
+    let mut armed = false;
     let mut motion_error = None;
     while let Ok(request) = rx.recv().await {
+        let ends_drag = matches!(request, Request::EndDrag { .. });
         if let Err(err) = accept(state, request).await {
             motion_error = Some(err);
             rx.close();
             break;
         }
+        armed = !ends_drag;
     }
     let capture = capture.await;
     let commit = motion_error.is_none() && capture.as_ref().is_ok_and(|commit| *commit);
-    let finish = accept(state, Request::EndDrag { commit }).await;
+    let finish = if armed {
+        accept(state, Request::EndDrag { commit }).await
+    } else {
+        Ok(())
+    };
     if let Some(err) = motion_error {
         return Err(err);
     }

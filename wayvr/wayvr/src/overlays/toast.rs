@@ -206,6 +206,7 @@ impl Toast {
     }
 
     pub fn expire_now(app: &mut AppState, id: ToastId) {
+        app.toast_queue.queue.retain(|toast| toast.id != id);
         Self::set_expiry(app, id, Instant::now());
     }
 

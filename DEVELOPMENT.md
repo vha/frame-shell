@@ -82,16 +82,20 @@ hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd("alacritty -e wayvrctl virtual-pane
 hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("wayvrctl virtual-panel drag"))
 ```
 
-Point at a virtual output and press the drag shortcut. Then hold the left mouse button and move the mouse.
+Point at a shared physical monitor or virtual output and press the drag shortcut. The outline appears in the
+headset when the PC is ready to accept input. Hold the left mouse button and move the mouse.
 While held, the cursor is hidden and the panel can move beyond the edges of the desktop outputs.
 The panel turns to face the headset as it moves and stays at its starting distance until you scroll.
 Scroll for depth, hold Shift while scrolling for scale, or hold Ctrl for smaller adjustments. You can scroll
 as soon as the shortcut is armed. With no mouse button held, the adjustment commits when you pause scrolling.
-Hold the right mouse button instead to resize the output. Drag right or down to add width or height.
-The outline previews the new resolution. Release to apply it. A resized window share uses **Fixed resolution**.
-Release the mouse button to commit. Escape cancels. To move a panel when the cursor is on a physical screen,
-choose the panel in the picker and select **Drag with mouse**. The capture arms before the mouse press. Your
-regular Hyprland window-drag binding can stay in place.
+Right-drag a physical monitor to resize its VR panel live. Drag right or down to enlarge it, or left or up to
+shrink it. The panel keeps its aspect ratio and the monitor keeps its desktop resolution.
+Right-drag a virtual output to resize its resolution. The VR outline previews its new width and height.
+A resized window share uses **Fixed resolution**.
+Release the mouse button to commit. Escape cancels. The outline disappears when the gesture ends, and you can
+press the shortcut again as soon as you release. To target a different virtual panel from the output under
+the cursor, choose the panel in the picker and select **Drag with mouse**. The capture arms before the mouse press.
+Your regular Hyprland window-drag binding can stay in place.
 
 The non-interactive commands work without `fzf`. Use the PC source and surface IDs from `list`.
 

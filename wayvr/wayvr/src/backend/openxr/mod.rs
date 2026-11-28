@@ -439,7 +439,7 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
                 app.input_state.hmd,
             );
         }
-        let panel_preview = crate::frame_shell::drag_edit::resize_preview(&app, &overlays)
+        let panel_preview = crate::frame_shell::drag_edit::outline(&app, &mut overlays)
             .or_else(|| {
                 let (source, preview) = crate::frame_host::detach_preview()?;
                 Some(crate::frame_shell::detach_pose(&app, &overlays, source, &preview))
