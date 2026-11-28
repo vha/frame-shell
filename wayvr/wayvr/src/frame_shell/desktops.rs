@@ -440,6 +440,19 @@ pub fn poll_virtual_layout<T: Default>(
     }
 }
 
+fn take_due_layout_save(changed_ms: &AtomicU64, now_ms: u64, defer: bool) -> bool {
+    if defer {
+        return false;
+    }
+    let changed = changed_ms.load(Ordering::Relaxed);
+    if changed != 0 && now_ms >= changed.saturating_add(1000) {
+        changed_ms.store(0, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn poll_surfaces(app: &mut AppState) {
     if !EMBEDDED.load(Ordering::Relaxed) {
         return;
@@ -552,9 +565,11 @@ pub fn poll_surfaces(app: &mut AppState) {
         toast(app, format!("Volume {percent} %"));
     }
     update_floor(app);
-    let changed = LAYOUT_CHANGED_MS.load(Ordering::Relaxed);
-    if changed != 0 && START.elapsed().as_millis() as u64 >= changed + 1000 {
-        LAYOUT_CHANGED_MS.store(0, Ordering::Relaxed);
+    if take_due_layout_save(
+        &LAYOUT_CHANGED_MS,
+        START.elapsed().as_millis() as u64,
+        app.panel_drag.is_some(),
+    ) {
         app.tasks
             .enqueue(TaskType::Overlay(OverlayTask::SaveLayout));
     }
@@ -1128,5 +1143,20 @@ mod tests {
                 assert!((dimensions[axis] - extent[axis] as f32 / 1200.0).abs() < 0.0001);
             }
         }
+    }
+
+    #[test]
+    fn layout_save_waits_until_panel_drag_finishes() {
+        let changed_ms = AtomicU64::new(5_000);
+        assert!(!take_due_layout_save(&changed_ms, 5_999, false));
+        assert_eq!(changed_ms.load(Ordering::Relaxed), 5_000);
+
+        assert!(!take_due_layout_save(&changed_ms, 6_000, true));
+        assert_eq!(changed_ms.load(Ordering::Relaxed), 5_000);
+
+        assert!(take_due_layout_save(&changed_ms, 6_000, false));
+        assert_eq!(changed_ms.load(Ordering::Relaxed), 0);
+
+        assert!(!take_due_layout_save(&changed_ms, 7_000, false));
     }
 }

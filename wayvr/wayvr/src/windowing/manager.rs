@@ -274,8 +274,12 @@ where
                 }
                 self.visible_overlays_changed(app)?;
                 if crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
-                    self.persist_layout(app);
-                    save_state(&app.session.config)?;
+                    if app.panel_drag.is_some() {
+                        crate::frame_shell::mark_layout_save_pending();
+                    } else {
+                        self.persist_layout(app);
+                        save_state(&app.session.config)?;
+                    }
                 }
             }
             OverlayTask::ToggleKeepVisibleWhenHidden(sel) => {
@@ -285,9 +289,13 @@ where
                 self.set_edit_mode(!self.edit_mode, app)?;
             }
             OverlayTask::SaveLayout => {
-                self.persist_layout(app);
-                if let Err(e) = save_state(&app.session.config) {
-                    log::error!("Could not save state: {e:?}");
+                if app.panel_drag.is_some() {
+                    crate::frame_shell::mark_layout_save_pending();
+                } else {
+                    self.persist_layout(app);
+                    if let Err(e) = save_state(&app.session.config) {
+                        log::error!("Could not save state: {e:?}");
+                    }
                 }
             }
             OverlayTask::ShowDashboard => {

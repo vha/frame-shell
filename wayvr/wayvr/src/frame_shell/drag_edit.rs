@@ -24,6 +24,24 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const RESIZE_PIXELS_PER_SCALE_STEP: f32 = 48.0;
+const ACTIVITY_WINDOW: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelOutlineMode {
+    Ready,
+    Moving,
+    Resizing,
+    DetachPreview,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PanelOutlineSpec {
+    pub pose: Affine3A,
+    pub dimensions: Vec2,
+    pub mode: PanelOutlineMode,
+    pub elapsed: f32,
+    pub activity: f32,
+}
 
 pub(crate) struct Drag {
     owner: u64,
@@ -34,6 +52,9 @@ pub(crate) struct Drag {
     orbit: Orbit,
     resize: Option<Resize>,
     hint: ToastId,
+    started: Instant,
+    last_motion: Option<Instant>,
+    last_resize: Option<Instant>,
     updated: Instant,
 }
 
@@ -139,19 +160,28 @@ pub fn begin<T: Default>(
         .ok_or("Show the movable panel before dragging it.")?;
     let original = state.transform;
     config.pause_movement = true;
+    let resize_action = if is_virtual_surface(surface) {
+        "Resize resolution"
+    } else {
+        "Resize panel"
+    };
     let hint = Toast::new(
         ToastTopic::System,
         Some(Translation::from_raw_text("Panel controls")),
-        Translation::from_raw_text(
-            "Adjust the outlined panel\n\
-             Left-drag to move · Right-drag to resize\n\
-             Scroll for depth · Shift + scroll to zoom\n\
-             Release or pause scrolling to apply\n\
-             Ctrl for finer control · Esc to cancel",
-        ),
+        Translation::from_raw_text(""),
     )
-    .with_timeout(5.0)
+    .with_rows([
+        ("Left-drag", "Move panel"),
+        ("Right-drag", resize_action),
+        ("Scroll", "Adjust depth"),
+        ("Shift + Scroll", "Zoom size"),
+        ("Ctrl", "Finer control"),
+        ("Esc", "Cancel"),
+    ])
+    .with_footer("Release mouse or pause scroll to apply")
+    .with_timeout(6.0)
     .submit(app);
+    let now = Instant::now();
     app.panel_drag = Some(Drag {
         owner,
         source,
@@ -161,7 +191,10 @@ pub fn begin<T: Default>(
         orbit: Orbit::new(app.input_state.hmd.translation, original.translation),
         resize: None,
         hint,
-        updated: Instant::now(),
+        started: now,
+        last_motion: None,
+        last_resize: None,
+        updated: now,
     });
     Ok(())
 }
@@ -198,6 +231,7 @@ pub fn motion<T: Default>(
         .ok_or("The panel is no longer visible.")?;
     drag.updated = Instant::now();
     if translation != [0.0; 3] || scale_steps != 0.0 {
+        drag.last_motion = Some(drag.updated);
         let transform = &mut state.transform;
         if translation != [0.0; 3] {
             transform.translation = drag.orbit.move_by(translation);
@@ -241,11 +275,13 @@ pub fn resize<T>(
         // Right/down enlarges the monitor in VR, keeping the streamed aspect ratio.
         let steps =
             delta[0] / RESIZE_PIXELS_PER_SCALE_STEP + delta[1] / RESIZE_PIXELS_PER_SCALE_STEP;
+        let now = Instant::now();
         if steps != 0.0 {
             scale_by_steps(&mut state.transform, steps);
             overlay.config.dirty = true;
+            drag.last_resize = Some(now);
         }
-        drag.updated = Instant::now();
+        drag.updated = now;
         return Ok(());
     }
     if drag.resize.is_none() {
@@ -263,7 +299,11 @@ pub fn resize<T>(
         .as_mut()
         .expect("resize initialized")
         .apply(delta);
-    drag.updated = Instant::now();
+    let now = Instant::now();
+    if delta != [0.0; 2] {
+        drag.last_resize = Some(now);
+    }
+    drag.updated = now;
     Ok(())
 }
 
@@ -277,10 +317,31 @@ fn scale_by_steps(transform: &mut Affine3A, steps: f32) -> f32 {
     scale
 }
 
+fn outline_state(
+    last_motion_age: Option<Duration>,
+    last_resize_age: Option<Duration>,
+    active_virtual_resize: bool,
+) -> (PanelOutlineMode, f32) {
+    let activity = |age: Duration| {
+        1.0 - (age.as_secs_f32() / ACTIVITY_WINDOW.as_secs_f32()).clamp(0.0, 1.0)
+    };
+    if active_virtual_resize
+        || last_resize_age.is_some_and(|age| age < ACTIVITY_WINDOW)
+    {
+        let boost = last_resize_age.map_or(0.0, activity);
+        let floor = if active_virtual_resize { 0.45 } else { 0.0 };
+        (PanelOutlineMode::Resizing, boost.max(floor))
+    } else if let Some(age) = last_motion_age.filter(|age| *age < ACTIVITY_WINDOW) {
+        (PanelOutlineMode::Moving, activity(age))
+    } else {
+        (PanelOutlineMode::Ready, 0.0)
+    }
+}
+
 pub fn outline<T>(
     app: &AppState,
     overlays: &mut OverlayWindowManager<T>,
-) -> Option<(Affine3A, Vec2)> {
+) -> Option<PanelOutlineSpec> {
     let drag = app.panel_drag.as_ref()?;
     let overlay = overlays.mut_by_id(drag.overlay)?;
     let state = overlay
@@ -302,10 +363,21 @@ pub fn outline<T>(
     let density = pose.x_axis.length() / reference[0].max(reference[1]).max(1) as f32;
     // Put the outline just in front of the stream to avoid z-fighting.
     let mut pose = pose;
-    pose.translation += pose.z_axis.normalize_or_zero() * 0.01;
+    pose.translation += pose.z_axis.normalize_or_zero() * 0.006;
     let [width, height] = extent;
     let dimensions = Vec2::new(width as f32, height as f32) * density;
-    Some((pose, dimensions + Vec2::splat(0.012)))
+    let (mode, activity) = outline_state(
+        drag.last_motion.map(|t| t.elapsed()),
+        drag.last_resize.map(|t| t.elapsed()),
+        drag.resize.is_some(),
+    );
+    Some(PanelOutlineSpec {
+        pose,
+        dimensions,
+        mode,
+        elapsed: drag.started.elapsed().as_secs_f32(),
+        activity,
+    })
 }
 
 pub fn finish<T: Default>(
@@ -441,5 +513,23 @@ mod tests {
         assert!(nearer.abs_diff_eq(raised * 0.75, 1e-5));
         let farther = orbit.move_by([0.0, 0.0, -0.5]);
         assert!(farther.abs_diff_eq(raised, 1e-5));
+    }
+
+    #[test]
+    fn outline_state_tracks_mode_and_decay() {
+        assert_eq!(outline_state(None, None, false), (PanelOutlineMode::Ready, 0.0));
+        let (mode, act) = outline_state(Some(Duration::from_millis(70)), None, false);
+        assert_eq!(mode, PanelOutlineMode::Moving);
+        assert!(act > 0.7 && act < 0.85);
+        assert_eq!(
+            outline_state(Some(Duration::from_millis(400)), None, false),
+            (PanelOutlineMode::Ready, 0.0)
+        );
+        let (mode, act) = outline_state(Some(Duration::ZERO), None, true);
+        assert_eq!(mode, PanelOutlineMode::Resizing);
+        assert!((act - 0.45).abs() < 1e-5);
+        let (mode, act) = outline_state(None, Some(Duration::from_millis(35)), true);
+        assert_eq!(mode, PanelOutlineMode::Resizing);
+        assert!(act > 0.85);
     }
 }

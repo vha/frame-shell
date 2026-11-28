@@ -273,9 +273,14 @@ pub fn toast(app: &mut AppState, text: String) {
     .submit(app);
 }
 
+/// Mark the layout state to be persisted once the debounce settles.
+pub fn mark_layout_save_pending() {
+    LAYOUT_CHANGED_MS.store(START.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+}
+
 /// The shell is stopped without a chance to save on exit, so the layout is saved after every move
 pub fn layout_changed() {
-    LAYOUT_CHANGED_MS.store(START.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+    mark_layout_save_pending();
     mark_virtual_layout_dirty();
 }
 
