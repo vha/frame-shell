@@ -278,6 +278,7 @@ fn edit_overlay<T: Default>(
                 .as_mut()
                 .ok_or_else(|| "Show the virtual panel before moving it.".to_owned())?;
             nudge(&mut state.transform, direction, fine);
+            crate::windowing::window::save_transform(state, app);
             overlay.config.dirty = true;
             layout_changed();
         }
