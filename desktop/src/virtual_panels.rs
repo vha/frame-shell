@@ -1033,14 +1033,10 @@ impl Worker {
                     .then_some(id)
                 });
                 if let Some(surface) = moved_off {
-                    if self.follow_window_across_outputs(surface) {
-                        self.broadcast_targets();
-                        return;
+                    // Hyprland can change workspaces before the mouse button is released.
+                    if !self.return_drag_active(surface) {
+                        self.window_moved_off_panel(surface);
                     }
-                    eprintln!(
-                        "Popped-out window {norm} moved away from virtual workspace; closing virtual panel"
-                    );
-                    self.close_panel(surface, false, true);
                 } else {
                     self.broadcast_targets();
                 }
@@ -1057,6 +1053,34 @@ impl Worker {
                     self.broadcast_state();
                 }
             }
+        }
+    }
+
+    fn window_moved_off_panel(&mut self, surface: u32) {
+        let (Some(backend), Some(panel)) = (&self.backend, self.panels.get(&surface)) else {
+            return;
+        };
+        let PanelOwnership::Window {
+            address,
+            panel_workspace_id,
+            ..
+        } = &panel.ownership
+        else {
+            return;
+        };
+        // Queued events may describe an intermediate workspace during a drag.
+        let moved_off = backend.list_windows().is_ok_and(|windows| {
+            windows
+                .iter()
+                .any(|win| win.address == *address && win.workspace_id != *panel_workspace_id)
+        });
+        if moved_off && !self.follow_window_across_outputs(surface) {
+            eprintln!(
+                "Popped-out window moved away from its virtual workspace; closing panel {surface:#x}"
+            );
+            self.close_panel(surface, false, true);
+        } else {
+            self.broadcast_targets();
         }
     }
 
@@ -1945,6 +1969,76 @@ mod tests {
                     assert_eq!(returned.workspace_id, origin.workspace_id);
                     assert_eq!(returned.pos, origin.pos);
                 }
+            }
+            if let Ok(target) = std::env::var("FRAME_TEST_WINDOW_RETURN") {
+                use wayvr_ipc::virtual_panel::DetachGesture;
+
+                let monitors = backend.list_monitors().unwrap();
+                let destination = monitors
+                    .iter()
+                    .find(|monitor| monitor.name == target)
+                    .expect("drop destination");
+                let intermediate = monitors
+                    .iter()
+                    .find(|monitor| {
+                        monitor.name != destination.name
+                            && !capture::is_virtual_output_name(&monitor.name)
+                    })
+                    .expect("second physical monitor");
+                let window = backend
+                    .list_windows()
+                    .unwrap()
+                    .into_iter()
+                    .find(|window| window.address == address)
+                    .unwrap();
+                manager_ref.send(Command::Detach(DetachGesture::Begin {
+                    id: 1,
+                    address: address.clone(),
+                    cursor: window.pos.map(|axis| axis + 100),
+                }));
+                let first_message = lock(events_ref).messages.len();
+                manager_ref.send(Command::RequestState);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !lock(events_ref).messages[first_message..]
+                    .iter()
+                    .any(|msg| matches!(msg, HostMessage::VirtualState(_)))
+                {
+                    assert!(Instant::now() < deadline, "drag start was not processed");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                // Simulate Hyprland moving the window before the release arrives.
+                backend
+                    .move_window_to_workspace(&address, &intermediate.active_workspace_id.to_string())
+                    .unwrap();
+                manager_ref.send(Command::Event(CompositorEvent::WindowMoved {
+                    address: address.clone(),
+                    workspace_id: intermediate.active_workspace_id,
+                    workspace_name: intermediate.active_workspace_name.clone(),
+                }));
+                let (x, y) = destination.logical_pos;
+                manager_ref.send(Command::Detach(DetachGesture::Release {
+                    id: 1,
+                    cursor: [x + 100, y + 100],
+                }));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while backend
+                    .list_monitors()
+                    .unwrap()
+                    .iter()
+                    .any(|monitor| monitor.name == panel.output_name)
+                {
+                    assert!(Instant::now() < deadline, "window panel did not close after the drop");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let returned = backend
+                    .list_windows()
+                    .unwrap()
+                    .into_iter()
+                    .find(|window| window.address == address)
+                    .unwrap();
+                assert_eq!(returned.monitor_name, destination.name);
+                assert_eq!(returned.workspace_id, destination.active_workspace_id);
+                return;
             }
             manager_ref.send(Command::Close {
                 surface: panel.surface,

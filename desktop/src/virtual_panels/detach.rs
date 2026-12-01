@@ -5,8 +5,11 @@ use wayvr_ipc::{
     virtual_panel::{DetachGesture, DetachPlacement, DropEdge},
 };
 
-use super::{Worker, sizing::fitted_size};
-use crate::compositor::{MonitorGeometry, WindowInfo, normalize_window_address};
+use super::{PanelOwnership, Worker, sizing::fitted_size};
+use crate::{
+    capture,
+    compositor::{MonitorGeometry, WindowInfo, normalize_window_address},
+};
 
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const ARM_DELAY: Duration = Duration::from_millis(180);
@@ -23,6 +26,7 @@ pub(super) struct Gesture {
     candidate: Option<(DropEdge, Instant)>,
     preview: Option<DetachPlacement>,
     dragged_window: Option<WindowInfo>,
+    return_panel: Option<u32>,
 }
 
 pub(super) struct Creation {
@@ -65,9 +69,12 @@ impl Worker {
                 {
                     return;
                 }
-                self.cancel_detach();
-                if self.panels.len() >= self.capabilities.max_panels as usize
-                    || self.window_panel(&address).is_some()
+                if let Some(previous) = self.detach.take() {
+                    self.cancel_detach(previous);
+                }
+                let return_panel = self.window_panel(&address).map(|panel| panel.surface);
+                if return_panel.is_none()
+                    && self.panels.len() >= self.capabilities.max_panels as usize
                 {
                     return;
                 }
@@ -94,6 +101,7 @@ impl Worker {
                     candidate: None,
                     preview: None,
                     dragged_window: None,
+                    return_panel,
                 });
             }
             DetachGesture::Release { id, cursor } => {
@@ -102,6 +110,14 @@ impl Worker {
                     return;
                 }
                 let gesture = self.detach.take().expect("matching detach gesture");
+                if Instant::now() >= gesture.deadline {
+                    self.cancel_detach(gesture);
+                    return;
+                }
+                if let Some(surface) = gesture.return_panel {
+                    self.finish_return_drag(surface, cursor);
+                    return;
+                }
                 if gesture.preview.is_some() {
                     self.output.send(&HostMessage::DetachPreview(None));
                 }
@@ -126,12 +142,65 @@ impl Worker {
         }
     }
 
-    pub(super) fn cancel_detach(&mut self) {
-        if self
-            .detach
-            .take()
-            .is_some_and(|gesture| gesture.preview.is_some())
+    pub(super) fn return_drag_active(&self, surface: u32) -> bool {
+        self.detach
+            .as_ref()
+            .is_some_and(|gesture| gesture.return_panel == Some(surface))
+    }
+
+    fn finish_return_drag(&mut self, surface: u32, cursor: [i32; 2]) {
+        let (Some(backend), Some(panel)) = (&self.backend, self.panels.get(&surface)) else {
+            return;
+        };
+        let PanelOwnership::Window {
+            address,
+            restore_tiled,
+            ..
+        } = &panel.ownership
+        else {
+            return;
+        };
+        let destination = backend.list_monitors().ok().and_then(|monitors| {
+            monitors.into_iter().find(|monitor| {
+                !capture::is_virtual_output_name(&monitor.name)
+                    && monitor.active_workspace_id > 0
+                    && monitor.contains(cursor)
+            })
+        });
+        let Some(destination) = destination else {
+            self.window_moved_off_panel(surface);
+            return;
+        };
+        let Ok(windows) = backend.list_windows() else {
+            return;
+        };
+        let Some(window) = windows.iter().find(|window| window.address == *address) else {
+            return;
+        };
+        if (window.monitor_name != destination.name
+            || window.workspace_id != destination.active_workspace_id)
+            && let Err(err) = backend.move_window_to_workspace(
+                &window.address,
+                &destination.active_workspace_id.to_string(),
+            )
         {
+            self.output.send(&HostMessage::Error(format!(
+                "Could not move the window to {}: {err:#}",
+                destination.name
+            )));
+            self.window_moved_off_panel(surface);
+            return;
+        }
+        if *restore_tiled && window.floating {
+            let _ = backend.set_window_floating(&window.address, false);
+        }
+        self.close_panel(surface, false, true);
+    }
+
+    fn cancel_detach(&mut self, gesture: Gesture) {
+        if let Some(surface) = gesture.return_panel {
+            self.window_moved_off_panel(surface);
+        } else if gesture.preview.is_some() {
             self.output.send(&HostMessage::DetachPreview(None));
         }
     }
@@ -142,12 +211,10 @@ impl Worker {
         };
         let now = Instant::now();
         if now >= gesture.deadline {
-            if gesture.preview.is_some() {
-                self.output.send(&HostMessage::DetachPreview(None));
-            }
+            self.cancel_detach(gesture);
             return;
         }
-        if now < self.next_detach_poll {
+        if gesture.return_panel.is_some() || now < self.next_detach_poll {
             self.detach = Some(gesture);
             return;
         }
