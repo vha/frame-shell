@@ -26,6 +26,11 @@ const MOVE_BUTTON: u32 = 272;
 const RESIZE_BUTTON: u32 = 273;
 const SCROLL_SETTLE: Duration = Duration::from_millis(750);
 
+enum ScrollGesture {
+    Depth(Instant),
+    Zoom,
+}
+
 #[derive(Default)]
 struct Capture {
     outputs: Vec<(wl_output::WlOutput, String)>,
@@ -43,7 +48,7 @@ struct Capture {
     pointer_enter: Option<u32>,
     locked: bool,
     button_down: Option<u32>,
-    last_unheld_scroll: Option<Instant>,
+    unheld_scroll: Option<ScrollGesture>,
     shifts: [bool; 2],
     ctrls: [bool; 2],
     pending: [f64; 3],
@@ -61,16 +66,46 @@ impl Capture {
         }
     }
 
-    fn scroll(&mut self, value: f64) {
-        if self.button_down.is_none() {
-            self.last_unheld_scroll = Some(Instant::now());
-        }
+    fn scroll(&mut self, value: f64, now: Instant) {
         let value = value * self.precision();
-        if self.shifts.iter().any(|held| *held) {
+        let zoom = self.shifts.iter().any(|held| *held);
+        if self.button_down.is_none() {
+            self.unheld_scroll = Some(if zoom {
+                ScrollGesture::Zoom
+            } else {
+                ScrollGesture::Depth(now)
+            });
+        }
+        if zoom {
             self.scale_steps -= value / 15.0;
         } else {
             self.pending[2] -= value * 0.002;
         }
+    }
+
+    fn set_shift(&mut self, index: usize, down: bool) {
+        self.shifts[index] = down;
+        if self.completed.is_none()
+            && matches!(self.unheld_scroll, Some(ScrollGesture::Zoom))
+            && !self.shifts.iter().any(|held| *held)
+        {
+            self.completed = Some(true);
+        }
+    }
+
+    fn settle_scroll(&mut self, now: Instant) {
+        if self.completed.is_none()
+            && let Some(ScrollGesture::Depth(last_scroll)) = self.unheld_scroll
+            && now.duration_since(last_scroll) >= SCROLL_SETTLE
+        {
+            self.completed = Some(true);
+        }
+    }
+
+    fn idle_timed_out(&self, idle: Duration) -> bool {
+        !matches!(self.unheld_scroll, Some(ScrollGesture::Zoom))
+            && ((self.lock.is_none() && idle > Duration::from_secs(10))
+                || idle > Duration::from_secs(30))
     }
 
     fn cancel(&mut self) {
@@ -246,8 +281,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Capture {
                 let down = key_state == wl_keyboard::KeyState::Pressed;
                 match key {
                     1 if down => state.cancel(), // Escape
-                    42 => state.shifts[0] = down,
-                    54 => state.shifts[1] = down,
+                    42 => state.set_shift(0, down),
+                    54 => state.set_shift(1, down),
                     29 => state.ctrls[0] = down,
                     97 => state.ctrls[1] = down,
                     _ => {}
@@ -282,7 +317,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Capture {
                 wl_pointer::ButtonState::Pressed
                     if state.keyboard_focus
                         && state.button_down.is_none()
-                        && state.last_unheld_scroll.is_none()
+                        && state.unheld_scroll.is_none()
                         && state.completed.is_none()
                         && let (Some(constraints), Some(surface)) =
                             (&state.constraints, &state.surface) =>
@@ -312,7 +347,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Capture {
                 && state.completed.is_none()
                 && value != 0.0 =>
             {
-                state.scroll(value);
+                state.scroll(value, Instant::now());
             }
             _ => {}
         }
@@ -461,18 +496,11 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>, begin: Request) ->
         if state.pending != [0.0; 3] || state.scale_steps != 0.0 {
             last_activity = Instant::now();
         }
-        if state.completed.is_none()
-            && state
-                .last_unheld_scroll
-                .is_some_and(|time| time.elapsed() >= SCROLL_SETTLE)
-        {
-            state.completed = Some(true);
-        }
+        state.settle_scroll(Instant::now());
         if state
             .cancel
             .is_some_and(|time| time.elapsed() >= Duration::from_secs(2))
-            || (state.lock.is_none() && last_activity.elapsed() > Duration::from_secs(10))
-            || last_activity.elapsed() > Duration::from_secs(30)
+            || state.idle_timed_out(last_activity.elapsed())
         {
             break false;
         }
@@ -550,16 +578,56 @@ mod tests {
     ignore_events!(ZwlrVirtualPointerManagerV1, ZwlrVirtualPointerV1);
 
     #[test]
-    fn shift_wheel_scales_without_a_mouse_button() {
+    fn shift_wheel_scales_until_the_last_shift_is_released() {
         let mut capture = Capture {
             shifts: [true, false],
             ctrls: [true, false],
             ..Default::default()
         };
-        capture.scroll(-15.0);
+        let now = Instant::now();
+        capture.scroll(-15.0, now);
         assert_eq!(capture.scale_steps, 0.25);
         assert_eq!(capture.pending, [0.0; 3]);
-        assert!(capture.last_unheld_scroll.is_some());
+
+        let pause = Duration::from_secs(31);
+        capture.settle_scroll(now + pause);
+        assert_eq!(capture.completed, None);
+        assert!(!capture.idle_timed_out(pause));
+
+        capture.set_shift(1, true);
+        capture.set_shift(0, false);
+        assert_eq!(capture.completed, None);
+        capture.scroll(-15.0, now + pause);
+        assert_eq!(capture.scale_steps, 0.5);
+        capture.set_shift(1, false);
+        assert_eq!(capture.completed, Some(true));
+    }
+
+    #[test]
+    fn depth_scroll_settles_after_the_last_wheel_event() {
+        let mut capture = Capture::default();
+        let now = Instant::now();
+        capture.scroll(-15.0, now);
+        capture.scroll(-15.0, now + SCROLL_SETTLE / 2);
+        assert_eq!(capture.pending[2], 0.06);
+        assert_eq!(capture.scale_steps, 0.0);
+        capture.settle_scroll(now + SCROLL_SETTLE);
+        assert_eq!(capture.completed, None);
+        capture.settle_scroll(now + SCROLL_SETTLE + SCROLL_SETTLE / 2);
+        assert_eq!(capture.completed, Some(true));
+    }
+
+    #[test]
+    fn shift_release_does_not_finish_a_mouse_drag() {
+        let mut capture = Capture {
+            button_down: Some(MOVE_BUTTON),
+            shifts: [true, false],
+            ..Default::default()
+        };
+        capture.scroll(-15.0, Instant::now());
+        capture.set_shift(0, false);
+        assert_eq!(capture.scale_steps, 1.0);
+        assert_eq!(capture.completed, None);
     }
 
     #[test]

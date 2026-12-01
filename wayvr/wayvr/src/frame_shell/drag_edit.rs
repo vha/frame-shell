@@ -178,7 +178,7 @@ pub fn begin<T: Default>(
         ("Ctrl", "Finer control"),
         ("Esc", "Cancel"),
     ])
-    .with_footer("Release mouse or pause scroll to apply")
+    .with_footer("Release mouse or Shift, or pause depth scrolling")
     .with_timeout(6.0)
     .submit(app);
     let now = Instant::now();

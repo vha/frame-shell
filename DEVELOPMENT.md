@@ -87,7 +87,8 @@ headset when the PC is ready to accept input. Hold the left mouse button and mov
 While held, the cursor is hidden and the panel can move beyond the edges of the desktop outputs.
 The panel turns to face the headset as it moves and stays at its starting distance until you scroll.
 Scroll for depth, hold Shift while scrolling for scale, or hold Ctrl for smaller adjustments. You can scroll
-as soon as the shortcut is armed. With no mouse button held, the adjustment commits when you pause scrolling.
+as soon as the shortcut is armed. With no mouse button held, pause scrolling to apply depth changes or release
+Shift to apply zoom.
 Right-drag a physical monitor to resize its VR panel live. Drag right or down to enlarge it, or left or up to
 shrink it. The panel keeps its aspect ratio and the monitor keeps its desktop resolution.
 Right-drag a virtual output to resize its resolution. The VR outline previews its new width and height.
