@@ -173,6 +173,10 @@ pub struct EditModeBackendWrapper {
 }
 
 impl OverlayBackend for EditModeBackendWrapper {
+    fn surface_scale(&self) -> f32 {
+        self.inner.surface_scale()
+    }
+
     fn init(&mut self, app: &mut crate::state::AppState) -> anyhow::Result<()> {
         self.inner.init(app)?;
         self.panel.init(app)
