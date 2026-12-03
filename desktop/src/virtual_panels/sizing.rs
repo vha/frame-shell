@@ -499,7 +499,7 @@ impl Worker {
                         serial,
                     });
             }
-            lock(&self.shared.keyframes).insert(surface);
+            self.shared.request_keyframe(surface);
             self.wait_for_frame(surface, size, serial)
         })();
 
@@ -524,7 +524,7 @@ impl Worker {
                         .expect("sizing panel")
                         .capture_thread = Some(capture);
                 }
-                lock(&self.shared.keyframes).insert(surface);
+                self.shared.request_keyframe(surface);
                 Ok(())
             })();
             lock(&self.shared.resizing_virtual_outputs).remove(&surface);

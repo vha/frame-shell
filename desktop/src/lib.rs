@@ -143,6 +143,7 @@ pub struct Shared {
     pub visibility: Mutex<HashMap<u32, bool>>,
     /// Monitors whose next frame must be a keyframe
     pub keyframes: Mutex<HashSet<u32>>,
+    virtual_capture_wakes: Mutex<HashMap<u32, Arc<wayland_capture::CaptureWake>>>,
     /// Last keyframe sent by each virtual capture worker.
     pub virtual_keyframe_sizes: Mutex<HashMap<u32, (u32, u32)>>,
     pub resizing_virtual_outputs: Mutex<HashSet<u32>>,
@@ -184,6 +185,44 @@ impl Shared {
             bitrate_per_1080p: 16000,
             hevc: false,
         })
+    }
+
+    fn set_settings(&self, settings: DesktopSettings) {
+        let changed = lock(&self.settings).replace(settings) != Some(settings);
+        if changed {
+            self.wake_virtual_captures();
+        }
+    }
+
+    pub fn set_visibility(&self, surface: u32, visible: bool) {
+        let previous = lock(&self.visibility).insert(surface, visible).unwrap_or(true);
+        if previous != visible {
+            self.wake_virtual_capture(surface);
+        }
+    }
+
+    pub fn request_keyframe(&self, surface: u32) {
+        if lock(&self.keyframes).insert(surface) {
+            self.wake_virtual_capture(surface);
+        }
+    }
+
+    pub fn cancel_virtual_capture(&self, surface: u32, cancel: &AtomicBool) {
+        cancel.store(true, Ordering::Release);
+        self.wake_virtual_capture(surface);
+    }
+
+    fn wake_virtual_capture(&self, surface: u32) {
+        let wake = lock(&self.virtual_capture_wakes).get(&surface).cloned();
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+    }
+
+    fn wake_virtual_captures(&self) {
+        for wake in lock(&self.virtual_capture_wakes).values() {
+            wake.notify();
+        }
     }
 
     pub fn update_outputs(&self, output: &Output, outputs: Vec<capture::OutputGeometry>) {
@@ -295,13 +334,13 @@ impl Host {
     fn receive(&self, message: ShellMessage) {
         match message {
             ShellMessage::DesktopSettings(settings) => {
-                *lock(&self.shared.settings) = Some(DesktopSettings {
+                self.shared.set_settings(DesktopSettings {
                     bitrate_per_1080p: settings.bitrate_per_1080p.clamp(1000, 150000),
                     ..settings
                 });
             }
             ShellMessage::DesktopVisibility { surface, visible } => {
-                lock(&self.shared.visibility).insert(surface, visible);
+                self.shared.set_visibility(surface, visible);
             }
             ShellMessage::StopGame { app_id, force } => {
                 if app_id.parse::<u64>().is_ok() {
@@ -384,6 +423,7 @@ impl Host {
 
     fn stop(self) {
         self.output.stop.store(true, Ordering::Release);
+        self.shared.wake_virtual_captures();
         self.virtuals.send(virtual_panels::Command::Shutdown);
         *self
             .output
@@ -458,7 +498,7 @@ pub unsafe extern "C" fn frame_host_receive(host: *mut frame_host, data: *const 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn frame_host_request_keyframe(host: *mut frame_host, surface: u32) {
     if let Some(host) = unsafe { host.cast::<Host>().as_ref() } {
-        lock(&host.shared.keyframes).insert(surface);
+        host.shared.request_keyframe(surface);
     }
 }
 

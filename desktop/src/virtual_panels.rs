@@ -820,7 +820,7 @@ impl Worker {
                                     size,
                                     serial,
                                 });
-                                crate::lock(&self.shared.keyframes).insert(surface);
+                                self.shared.request_keyframe(surface);
                                 serial
                             });
                     if let Err(error) = self.wait_for_frame(surface, size, serial) {
@@ -971,7 +971,7 @@ impl Worker {
         let Some(mut panel) = self.panels.remove(&surface) else {
             return;
         };
-        panel.cancel.store(true, Ordering::Release);
+        self.shared.cancel_virtual_capture(surface, &panel.cancel);
         if let Some(handle) = panel.capture_thread.take() {
             let _ = handle.join();
         }

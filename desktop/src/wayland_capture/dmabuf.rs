@@ -1,6 +1,6 @@
 //! GBM-backed Wayland capture buffers imported by the VA postprocessor.
 
-use super::{CaptureState, poll_wayland};
+use super::{CaptureState, CaptureWake, wait_for_events};
 use anyhow::{Context, Result, ensure};
 use gstreamer as gst;
 use gstreamer_allocators::{DmaBufAllocator, prelude::*};
@@ -256,6 +256,8 @@ impl Pool {
         conn: &Connection,
         queue: &mut EventQueue<CaptureState>,
         state: &mut CaptureState,
+        wake: &CaptureWake,
+        stopping: impl Fn() -> bool,
     ) -> Result<Self> {
         let size = state.active_size;
         let caps = gst::ElementFactory::make("vapostproc")
@@ -330,10 +332,17 @@ impl Pool {
                                 })?;
                             }
                             ensure!(
+                                !stopping()
+                                    && state.constraints_gen == generation
+                                    && !state.session_stopped
+                                    && !state.output_removed,
+                                "Capture changed while importing a DMA-BUF"
+                            );
+                            ensure!(
                                 Instant::now() < deadline,
                                 "Timed out importing the Wayland DMA-BUF"
                             );
-                            poll_wayland(conn, queue, state, 10)?;
+                            wait_for_events(conn, queue, state, wake, None, Some(deadline))?;
                         };
                         Ok(Slot {
                             wl_buffer: buffer,
@@ -346,7 +355,8 @@ impl Pool {
                 );
                 params.destroy();
                 ensure!(
-                    state.constraints_gen == generation
+                    !stopping()
+                        && state.constraints_gen == generation
                         && !state.session_stopped
                         && !state.output_removed,
                     "Capture constraints changed while importing DMA-BUFs"

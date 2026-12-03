@@ -5,14 +5,17 @@ mod dmabuf;
 use crate::{Output, Shared, capture, lock};
 use anyhow::{Context, Result, bail};
 use gstreamer::{self as gst, prelude::*};
-use gstreamer_app::{AppSink, AppSrc};
-#[cfg(test)]
-use std::sync::Arc;
+use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use std::{
     ffi::CString,
+    fs::File,
+    io::{self, Read, Write},
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wayvr_ipc::{frame::DesktopSettings, metrics};
@@ -42,6 +45,56 @@ use wlx_capture::wayland_protocols::ext::{
 };
 
 use wlx_capture::wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+const ENCODER_RETRY: Duration = Duration::from_millis(100);
+const DMABUF_TIMEOUT: Duration = Duration::from_secs(2);
+const SLOT_RETRY: Duration = Duration::from_millis(5);
+
+/// Coalesces encoder and host notifications into a single pollable wakeup.
+pub(crate) struct CaptureWake(File);
+
+impl CaptureWake {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Err(err) = (&self.0).write_all(&1_u64.to_ne_bytes())
+            && err.kind() != io::ErrorKind::WouldBlock
+        {
+            eprintln!("Could not wake virtual capture: {err}");
+        }
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        (&self.0).read_exact(&mut [0_u8; 8])
+    }
+}
+
+struct RegisteredWake<'a> {
+    id: u32,
+    shared: &'a Shared,
+    wake: Arc<CaptureWake>,
+}
+
+impl<'a> RegisteredWake<'a> {
+    fn new(id: u32, shared: &'a Shared) -> io::Result<Self> {
+        let wake = Arc::new(CaptureWake::new()?);
+        lock(&shared.virtual_capture_wakes).insert(id, wake.clone());
+        Ok(Self { id, shared, wake })
+    }
+}
+
+impl Drop for RegisteredWake<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.virtual_capture_wakes).remove(&self.id);
+    }
+}
 
 /// Returns true when the compositor advertises `ext_image_copy_capture_manager_v1` and
 /// `ext_output_image_capture_source_manager_v1`.
@@ -480,6 +533,8 @@ struct EncoderPipeline {
     pipeline: gst::Pipeline,
     appsrc: AppSrc,
     appsink: AppSink,
+    bus: gst::Bus,
+    bus_fd: i32,
     hevc: bool,
     applied_bitrate: u32,
     width: u32,
@@ -494,6 +549,7 @@ impl EncoderPipeline {
         height: u32,
         buffers: &CaptureBuffers,
         settings: DesktopSettings,
+        wake: &Arc<CaptureWake>,
     ) -> Result<Self> {
         let bitrate = capture::scaled_bitrate(settings, width, height);
         // Wayland capture is already paced. Feed static frames straight to
@@ -519,12 +575,30 @@ impl EncoderPipeline {
             .context("Missing appsink")?
             .downcast::<AppSink>()
             .map_err(|_| anyhow::anyhow!("Invalid appsink element"))?;
+        let notify = wake.clone();
+        appsink.set_callbacks(
+            AppSinkCallbacks::builder()
+                .new_sample(move |_| {
+                    notify.notify();
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        let bus = pipeline.bus().context("Missing virtual encoder bus")?;
+        let mut bus_poll = std::mem::MaybeUninit::uninit();
+        // GStreamer owns this fd for the lifetime of the bus. Only poll it.
+        let bus_fd = unsafe {
+            gst::ffi::gst_bus_get_pollfd(bus.as_ptr(), bus_poll.as_mut_ptr());
+            bus_poll.assume_init().fd
+        };
 
         pipeline.set_state(gst::State::Playing)?;
         Ok(Self {
             pipeline,
             appsrc,
             appsink,
+            bus,
+            bus_fd,
             hevc: settings.hevc,
             applied_bitrate: bitrate,
             width,
@@ -576,24 +650,52 @@ impl Drop for EncoderPipeline {
     }
 }
 
-fn poll_wayland(
+fn wait_for_events(
     conn: &Connection,
     queue: &mut EventQueue<CaptureState>,
     state: &mut CaptureState,
-    timeout_ms: i32,
+    wake: &CaptureWake,
+    bus_fd: Option<i32>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
-    let _ = conn.flush();
+    let write_pending = match conn.flush() {
+        Ok(()) => false,
+        Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => true,
+        Err(err) => return Err(err.into()),
+    };
     if queue.dispatch_pending(state)? > 0 {
         return Ok(());
     }
     if let Some(guard) = queue.prepare_read() {
-        let mut pfd = libc::pollfd {
-            fd: conn.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc > 0 {
+        let mut fds = [
+            libc::pollfd {
+                fd: conn.as_fd().as_raw_fd(),
+                events: libc::POLLIN | if write_pending { libc::POLLOUT } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: bus_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout_ms = deadline.map_or(-1, |deadline| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+        });
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err).context("Wait for virtual capture events");
+            }
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
             match guard.read() {
                 Ok(_) => {
                     queue.dispatch_pending(state)?;
@@ -603,6 +705,9 @@ fn poll_wayland(
             }
         } else {
             drop(guard);
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            wake.clear()?;
         }
     } else {
         queue.dispatch_pending(state)?;
@@ -619,6 +724,12 @@ pub fn stream_virtual_output(
     output: &Output,
     shared: &Shared,
 ) -> Result<()> {
+    let registration = RegisteredWake::new(id, shared).context("Create virtual capture wakeup")?;
+    let wake = &registration.wake;
+    let stopping = || cancel.load(Ordering::Acquire) || output.stopped();
+    if stopping() {
+        return Ok(());
+    }
     let conn = Connection::connect_to_env().context("Connect to Wayland for virtual capture")?;
     let (globals, mut queue) = registry_queue_init::<CaptureState>(&conn)?;
     let qh = queue.handle();
@@ -650,22 +761,19 @@ pub fn stream_virtual_output(
 
     let wait_deadline = Instant::now() + Duration::from_secs(3);
     while state.target_output().is_none() {
-        if cancel.load(Ordering::Acquire) || output.stopped() {
+        if stopping() {
             return Ok(());
         }
         if Instant::now() >= wait_deadline {
             bail!("Timed out waiting for Wayland output {output_name}");
         }
-        poll_wayland(&conn, &mut queue, &mut state, 25)?;
+        wait_for_events(&conn, &mut queue, &mut state, wake, None, Some(wait_deadline))?;
     }
 
     let mut try_dmabuf = dmabuf.is_some();
     let mut playing = lock(&shared.visibility).get(&id).copied().unwrap_or(true);
 
-    'session_loop: while !cancel.load(Ordering::Acquire)
-        && !output.stopped()
-        && !state.output_removed
-    {
+    while !stopping() && !state.output_removed {
         let Some(wl_output) = state.target_output().cloned() else {
             break;
         };
@@ -682,23 +790,18 @@ pub fn stream_virtual_output(
         let mut next_capture_at = Instant::now();
         let mut last_push_at = next_capture_at - Duration::from_secs(1);
         let mut first_push_at = None;
-        let frame_interval = Duration::from_nanos(1_000_000_000 / 60);
+        let mut wake_at = None;
 
-        while !cancel.load(Ordering::Acquire)
-            && !output.stopped()
-            && !state.output_removed
-            && !state.session_stopped
-        {
-            let poll_timeout = if !playing {
-                50
-            } else if in_flight_frame.is_some() {
-                5
-            } else {
-                let until_capture = next_capture_at.saturating_duration_since(Instant::now());
-                (until_capture.as_micros().div_ceil(1000) as i32).clamp(1, 5)
-            };
-            poll_wayland(&conn, &mut queue, &mut state, poll_timeout)?;
-            if state.session_stopped || state.output_removed {
+        'capture: while !stopping() && !state.output_removed && !state.session_stopped {
+            wait_for_events(
+                &conn,
+                &mut queue,
+                &mut state,
+                wake,
+                encoder.as_ref().map(|enc| enc.bus_fd),
+                wake_at.take(),
+            )?;
+            if stopping() || state.session_stopped || state.output_removed {
                 break;
             }
 
@@ -719,12 +822,18 @@ pub fn stream_virtual_output(
                 active_gen = state.constraints_gen;
                 let mut new_buffers = None;
                 if try_dmabuf && let Some(dmabuf) = &dmabuf {
-                    match dmabuf::Pool::new(dmabuf, &conn, &mut queue, &mut state) {
+                    match dmabuf::Pool::new(dmabuf, &conn, &mut queue, &mut state, wake, stopping) {
                         Ok(pool) => {
                             new_buffers = Some(CaptureBuffers::Dmabuf(pool));
                         }
-                        Err(_) if state.session_stopped || state.output_removed => break,
-                        Err(_) if state.constraints_gen != active_gen => continue,
+                        Err(_) if stopping() || state.session_stopped || state.output_removed => {
+                            break;
+                        }
+                        Err(_) if state.constraints_gen != active_gen => {
+                            // The new constraints arrived while importing buffers.
+                            wake_at = Some(Instant::now());
+                            continue;
+                        }
                         Err(err) => {
                             eprintln!("Virtual surface {id} ({output_name}): using SHM: {err:#}");
                             try_dmabuf = false;
@@ -747,7 +856,7 @@ pub fn stream_virtual_output(
             let rebuild_encoder = encoder.as_ref().is_none_or(|enc| enc.hevc != settings.hevc);
             if rebuild_encoder {
                 drop(encoder.take());
-                match EncoderPipeline::new(width, height, buffers, settings) {
+                match EncoderPipeline::new(width, height, buffers, settings, wake) {
                     Ok(new_encoder) => encoder = Some(new_encoder),
                     Err(err) if buffers.is_dmabuf() => {
                         eprintln!("Virtual surface {id} ({output_name}): using SHM: {err:#}");
@@ -823,8 +932,7 @@ pub fn stream_virtual_output(
                     || resumed
                     || keyframe_requested
                     || rebuild_encoder
-                    || (announced.is_none()
-                        && last_push_at.elapsed() >= Duration::from_millis(100)))
+                    || (announced.is_none() && last_push_at.elapsed() >= ENCODER_RETRY))
             {
                 match enc.push_latest(output_name, buffers) {
                     Ok(true) => {
@@ -841,8 +949,11 @@ pub fn stream_virtual_output(
                 }
             }
 
-            if playing && in_flight_frame.is_none() && Instant::now() >= next_capture_at {
-                if let Some((slot, wl_buffer)) = buffers.available() {
+            if playing && in_flight_frame.is_none() {
+                let now = Instant::now();
+                if now < next_capture_at {
+                    wake_at = Some(next_capture_at);
+                } else if let Some((slot, wl_buffer)) = buffers.available() {
                     let frame = session.create_frame(&qh, ());
                     frame.attach_buffer(wl_buffer);
                     frame.damage_buffer(0, 0, width as i32, height as i32);
@@ -850,13 +961,17 @@ pub fn stream_virtual_output(
                     let _ = conn.flush();
                     in_flight_frame = Some((frame, slot));
                     state.frame_status = FrameStatus::Pending;
-                    next_capture_at = (next_capture_at + frame_interval).max(Instant::now());
-                } else if next_capture_at.elapsed() >= Duration::from_secs(2) {
+                    next_capture_at = (next_capture_at + FRAME_INTERVAL).max(Instant::now());
+                } else if now >= next_capture_at + DMABUF_TIMEOUT {
                     eprintln!(
                         "Virtual surface {id} ({output_name}): using SHM after DMA-BUF slots stopped recycling"
                     );
                     try_dmabuf = false;
                     break;
+                } else {
+                    // A slot needs both its GStreamer references and GPU fences to
+                    // clear. Reference releases have no pollable notification.
+                    wake_at = Some((now + SLOT_RETRY).min(next_capture_at + DMABUF_TIMEOUT));
                 }
             }
 
@@ -898,33 +1013,39 @@ pub fn stream_virtual_output(
                 metrics::emit(output_name, "sent", buffer.offset(), bytes);
             }
 
-            if let Some(bus) = enc.pipeline.bus()
-                && let Some(msg) = bus.pop_filtered(&[
-                    gst::MessageType::Error,
-                    gst::MessageType::Eos,
-                    gst::MessageType::Warning,
-                ])
-            {
+            for msg in enc.bus.iter_filtered(&[
+                gst::MessageType::Error,
+                gst::MessageType::Eos,
+                gst::MessageType::Warning,
+            ]) {
                 if msg.type_() != gst::MessageType::Warning {
                     if buffers.is_dmabuf() {
                         eprintln!("Virtual surface {id} ({output_name}): using SHM: {msg:?}");
                         try_dmabuf = false;
-                        break;
+                        break 'capture;
                     }
                     bail!("Virtual capture GStreamer error: {msg:?}");
                 }
                 metrics::event(output_name, &format!("{msg:?}"));
             }
 
-            if buffers.is_dmabuf()
+            if playing
                 && announced.is_none()
-                && first_push_at.is_some_and(|first| first.elapsed() >= Duration::from_secs(2))
+                && let Some(first_push) = first_push_at
             {
-                eprintln!(
-                    "Virtual surface {id} ({output_name}): using SHM after DMA-BUF encoder timeout"
-                );
-                try_dmabuf = false;
-                break;
+                let fallback_at = buffers.is_dmabuf().then_some(first_push + DMABUF_TIMEOUT);
+                if fallback_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                    eprintln!(
+                        "Virtual surface {id} ({output_name}): using SHM after DMA-BUF encoder timeout"
+                    );
+                    try_dmabuf = false;
+                    break;
+                }
+                wake_at = wake_at
+                    .into_iter()
+                    .chain([last_push_at + ENCODER_RETRY])
+                    .chain(fallback_at)
+                    .min();
             }
         }
 
@@ -939,10 +1060,13 @@ pub fn stream_virtual_output(
         source.destroy();
         let _ = conn.flush();
 
-        if state.output_removed || cancel.load(Ordering::Acquire) || output.stopped() {
-            break 'session_loop;
+        if state.output_removed || stopping() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
+        if stopping() {
+            break;
+        }
         let _ = queue.roundtrip(&mut state);
         if state.target_output().is_none() {
             break;
@@ -1097,12 +1221,22 @@ mod tests {
         let frames_after = events_ref.lock().unwrap().video_frames;
         println!("Visible frames over 1s: {}", frames_after - frames_before);
 
-        lock(&shared.visibility).insert(surface, false);
+        lock(&shared.virtual_keyframe_sizes).remove(&surface);
+        shared.request_keyframe(surface);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock(&shared.virtual_keyframe_sizes).contains_key(&surface)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sent_keyframe = lock(&shared.virtual_keyframe_sizes).contains_key(&surface);
+
+        shared.set_visibility(surface, false);
         std::thread::sleep(Duration::from_millis(200));
         let hidden_frames = events_ref.lock().unwrap().video_frames;
         std::thread::sleep(Duration::from_millis(250));
         let stayed_paused = hidden_frames == events_ref.lock().unwrap().video_frames;
-        lock(&shared.visibility).insert(surface, true);
+        shared.set_visibility(surface, true);
         let deadline = Instant::now() + Duration::from_secs(2);
         while events_ref.lock().unwrap().video_frames == hidden_frames && Instant::now() < deadline
         {
@@ -1110,7 +1244,17 @@ mod tests {
         }
         let resumed = events_ref.lock().unwrap().video_frames > hidden_frames;
 
-        cancel.store(true, Ordering::Release);
+        shared.set_visibility(surface, false);
+        std::thread::sleep(Duration::from_millis(50));
+        shared.cancel_virtual_capture(surface, &cancel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            handle.is_finished(),
+            "hidden capture did not wake for cancellation"
+        );
         let res = handle.join().expect("join capture thread");
         assert!(res.is_ok(), "capture returned error: {res:?}");
         assert!(
@@ -1123,5 +1267,6 @@ mod tests {
         }
         assert!(stayed_paused, "hidden output continued streaming");
         assert!(resumed, "no frame sent on resume");
+        assert!(sent_keyframe, "no keyframe sent after request");
     }
 }
