@@ -95,6 +95,12 @@ pub struct InputState {
 }
 
 impl InputState {
+    pub(crate) fn is_grabbing(&self) -> bool {
+        self.pointers
+            .iter()
+            .any(|pointer| pointer.interaction.grabbed.is_some())
+    }
+
     pub(crate) fn is_grabbing_anchor(&self) -> bool {
         self.pointers.iter().any(|pointer| {
             pointer

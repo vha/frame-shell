@@ -164,6 +164,7 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         lines.allocate(&xr_state, &app)?,
     ];
     let mut panel_outline = PanelOutline::new(&app)?;
+    let mut virtual_layout = crate::frame_shell::VirtualLayoutSync::default();
     let mut detach_preview_started: Option<Instant> = None;
 
     let watch_id = overlays.lookup(WATCH_NAME).unwrap(); // want panic
@@ -600,8 +601,8 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         crate::frame_shell::poll_surfaces(&mut app, &mut overlays);
         crate::frame_shell::poll_desktop_visibility(&overlays);
         crate::frame_shell::poll_window_moves(&app, &mut overlays);
-        if app.panel_drag.is_none() {
-            crate::frame_shell::poll_virtual_layout(&overlays);
+        if app.panel_drag.is_none() && !app.input_state.is_grabbing() {
+            virtual_layout.poll(&overlays);
         }
         app.tasks.retrieve_due(&mut due_tasks);
         while let Some(task) = due_tasks.pop_front() {

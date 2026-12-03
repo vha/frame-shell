@@ -126,6 +126,7 @@ pub(crate) extern "C" fn connected(source: u32, connected: bool, vr: bool) {
         release_frame(id);
     }
     crate::frame_host::disconnected(source);
+    mark_virtual_layout_dirty();
     clear_virtual_layout(source);
     CONNECTED.store(crate::frame_host::vr_source().is_some(), Ordering::Relaxed);
     let mut state = LOBBY_STATE

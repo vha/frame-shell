@@ -139,8 +139,8 @@ static START: std::sync::LazyLock<std::time::Instant> =
 static LAYOUT_CHANGED_MS: AtomicU64 = AtomicU64::new(0);
 /// Automatically sync VR virtual panel 3D arrangement back to the PC's 2D monitor layout
 static VIRTUAL_AUTO_SYNC: AtomicBool = AtomicBool::new(true);
-/// Debounce timer for 3D-to-2D virtual panel layout sync (ms since START, 0 = clean)
-static VIRTUAL_LAYOUT_DIRTY_MS: AtomicU64 = AtomicU64::new(0);
+/// Advances when an input to the 3D-to-2D virtual panel layout solver changes.
+static VIRTUAL_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(0);
 static FLOOR_PINNED: AtomicBool = AtomicBool::new(false);
 static FLOOR_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static FLOOR_SPAWNED: AtomicBool = AtomicBool::new(false);
@@ -286,7 +286,7 @@ pub fn layout_changed() {
 }
 
 pub fn mark_virtual_layout_dirty() {
-    VIRTUAL_LAYOUT_DIRTY_MS.store(START.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+    VIRTUAL_LAYOUT_REVISION.fetch_add(1, Ordering::Release);
 }
 
 pub fn virtual_auto_sync() -> bool {

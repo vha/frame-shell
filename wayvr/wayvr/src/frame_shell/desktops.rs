@@ -1,7 +1,11 @@
 //! PC monitors: their overlays, frames and the input sent back
 
 use super::*;
-use std::num::NonZeroU32;
+use std::{
+    num::NonZeroU32,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 pub(crate) extern "C" fn desktop_surface(info: *const DesktopSurface) {
     let Some(info) = (unsafe { info.as_ref() }) else {
@@ -303,20 +307,108 @@ pub fn poll_window_moves<T: Default>(
     }
 }
 
-/// Solves and pushes 2D compositor panel coordinates when virtual panel 3D poses settle (~350 ms debounce).
-pub fn poll_virtual_layout<T: Default>(
-    overlays: &crate::windowing::manager::OverlayWindowManager<T>,
-) {
-    if !EMBEDDED.load(Ordering::Relaxed) || !virtual_auto_sync() {
-        return;
-    }
-    let dirty_at = VIRTUAL_LAYOUT_DIRTY_MS.load(Ordering::Relaxed);
-    if dirty_at == 0 || (START.elapsed().as_millis() as u64) < dirty_at + 350 {
-        return;
-    }
+const LAYOUT_DEBOUNCE: Duration = Duration::from_millis(350);
+const LAYOUT_SPAWN_RETRY: Duration = Duration::from_millis(100);
 
+struct LayoutInput {
+    source: u32,
+    physical: Vec<PhysicalAnchor>,
+    virtuals: Vec<VirtualPanelPose>,
+    positions: BTreeMap<u32, [i32; 2]>,
+    overlay_poses: Vec<(Arc<str>, Option<glam::Affine3A>)>,
+    previous: BTreeMap<u32, CommittedPlacement>,
+}
+
+type LayoutJob = JoinHandle<Vec<(LayoutInput, LayoutSolution)>>;
+
+/// One background solve at a time. Only the OpenXR thread accesses overlays and publishes results.
+#[derive(Default)]
+pub(crate) struct VirtualLayoutSync {
+    revision: u64,
+    solve_at: Option<Instant>,
+    pending: Option<(u64, LayoutJob)>,
+    settled_sources: BTreeSet<u32>,
+}
+
+impl VirtualLayoutSync {
+    pub(crate) fn poll<T: Default>(
+        &mut self,
+        overlays: &crate::windowing::manager::OverlayWindowManager<T>,
+    ) {
+        if !EMBEDDED.load(Ordering::Relaxed) || !virtual_auto_sync() {
+            return;
+        }
+
+        let revision = VIRTUAL_LAYOUT_REVISION.load(Ordering::Acquire);
+        let now = Instant::now();
+        if self.revision != revision {
+            self.revision = revision;
+            self.solve_at = Some(now + LAYOUT_DEBOUNCE);
+            self.settled_sources.clear();
+        }
+        if let Some((_, job)) = &self.pending {
+            if !job.is_finished() {
+                return;
+            }
+            let (submitted, job) = self.pending.take().expect("finished layout job");
+            match job.join() {
+                Ok(results) if submitted == revision => {
+                    for (input, solution) in results {
+                        let source = input.source;
+                        if apply_layout(overlays, revision, input, solution) {
+                            self.settled_sources.insert(source);
+                        } else {
+                            self.solve_at = Some(now + LAYOUT_DEBOUNCE);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    log::error!("Virtual panel layout worker panicked");
+                }
+            }
+        }
+
+        if self.solve_at.is_none_or(|deadline| now < deadline) {
+            return;
+        }
+        let (inputs, waiting_for_spawn) = collect_layout_inputs(overlays, &self.settled_sources);
+        self.solve_at = waiting_for_spawn.then_some(now + LAYOUT_SPAWN_RETRY);
+        if inputs.is_empty() {
+            return;
+        }
+        if VIRTUAL_LAYOUT_REVISION.load(Ordering::Acquire) != revision {
+            return;
+        }
+        let job = thread::Builder::new()
+            .name("virtual-layout".into())
+            .spawn(move || {
+                inputs
+                    .into_iter()
+                    .map(|input| {
+                        let solution =
+                            solve_layout(&input.physical, &input.virtuals, None, &input.previous);
+                        (input, solution)
+                    })
+                    .collect()
+            });
+        match job {
+            Ok(job) => self.pending = Some((revision, job)),
+            Err(err) => log::error!("Could not start virtual panel layout worker: {err}"),
+        }
+    }
+}
+
+fn collect_layout_inputs<T: Default>(
+    overlays: &crate::windowing::manager::OverlayWindowManager<T>,
+    settled_sources: &BTreeSet<u32>,
+) -> (Vec<LayoutInput>, bool) {
+    let mut inputs = Vec::new();
     let mut waiting_for_spawn = false;
     for (source, _) in crate::frame_host::sources() {
+        if settled_sources.contains(&source) {
+            continue;
+        }
         let Some(vstate) = crate::frame_host::virtual_state(source) else {
             continue;
         };
@@ -325,14 +417,18 @@ pub fn poll_virtual_layout<T: Default>(
             continue;
         }
         let cookie = crate::frame_hosts::for_source(source).map(|pc| pc.id);
+        let mut overlay_poses =
+            Vec::with_capacity(vstate.physical_monitors.len() + vstate.panels.len());
         let physical: Vec<PhysicalAnchor> = vstate
             .physical_monitors
             .iter()
             .map(|m| {
-                let overlay_name = cookie.as_deref().map(|id| format!("{id} {}", m.name));
-                let transform = overlay_name
-                    .as_deref()
-                    .and_then(|name| overlays.overlay_transform(name));
+                let transform = cookie.as_deref().and_then(|id| {
+                    let name: Arc<str> = format!("{id} {}", m.name).into();
+                    let pose = overlays.overlay_transform(&name);
+                    overlay_poses.push((name, pose));
+                    pose
+                });
                 PhysicalAnchor {
                     key: m.name.clone(),
                     logical_pos: m.logical_pos,
@@ -359,6 +455,7 @@ pub fn poll_virtual_layout<T: Default>(
                 waiting_for_spawn = true;
                 continue;
             };
+            overlay_poses.push((name, Some(transform)));
             let key = (source, panel.surface);
             let attachment = detachments.get(&key).and_then(|detach| {
                 use wayvr_ipc::virtual_panel::DropEdge;
@@ -401,46 +498,69 @@ pub fn poll_virtual_layout<T: Default>(
         if virtuals.len() != vstate.panels.len() {
             continue;
         }
-        let prev = COMMITTED_PLACEMENTS
+        let previous = COMMITTED_PLACEMENTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&source)
             .cloned()
             .unwrap_or_default();
-        let solution = solve_layout(&physical, &virtuals, None, &prev);
-        COMMITTED_PLACEMENTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(source, solution.committed);
-        let changed = solution.targets.iter().any(|target| {
-            vstate
+        inputs.push(LayoutInput {
+            source,
+            physical,
+            virtuals,
+            positions: vstate
                 .panels
                 .iter()
-                .find(|p| p.surface == target.surface)
-                .is_some_and(|p| p.logical_pos != [target.x, target.y])
+                .map(|p| (p.surface, p.logical_pos))
+                .collect(),
+            overlay_poses,
+            previous,
         });
-        if changed {
-            crate::frame_host::send(
-                source,
-                &wayvr_ipc::frame::ShellMessage::SyncPanelLayout {
-                    placements: solution.targets,
-                    logical_sizes: virtuals
-                        .iter()
-                        .map(|p| (p.surface, p.logical_size))
-                        .collect(),
-                },
-            );
-        }
     }
+    (inputs, waiting_for_spawn)
+}
 
-    if !waiting_for_spawn {
-        let _ = VIRTUAL_LAYOUT_DIRTY_MS.compare_exchange(
-            dirty_at,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
+fn apply_layout<T: Default>(
+    overlays: &crate::windowing::manager::OverlayWindowManager<T>,
+    revision: u64,
+    input: LayoutInput,
+    solution: LayoutSolution,
+) -> bool {
+    if input
+        .overlay_poses
+        .iter()
+        .any(|(name, pose)| overlays.overlay_transform(name) != *pose)
+    {
+        return false;
+    }
+    {
+        let mut placements = COMMITTED_PLACEMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if VIRTUAL_LAYOUT_REVISION.load(Ordering::Acquire) != revision {
+            return false;
+        }
+        placements.insert(input.source, solution.committed);
+    }
+    if solution.targets.iter().any(|target| {
+        input
+            .positions
+            .get(&target.surface)
+            .is_some_and(|&pos| pos != [target.x, target.y])
+    }) {
+        crate::frame_host::send(
+            input.source,
+            &wayvr_ipc::frame::ShellMessage::SyncPanelLayout {
+                placements: solution.targets,
+                logical_sizes: input
+                    .virtuals
+                    .iter()
+                    .map(|p| (p.surface, p.logical_size))
+                    .collect(),
+            },
         );
     }
+    true
 }
 
 fn take_due_layout_save(changed_ms: &AtomicU64, now_ms: u64, defer: bool) -> bool {

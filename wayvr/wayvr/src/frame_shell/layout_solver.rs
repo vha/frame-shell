@@ -200,6 +200,64 @@ fn rigid_cluster(
     cluster
 }
 
+fn compaction_pairs(
+    rects: &[PlacedRect],
+    phys_count: usize,
+    axis: Axis,
+    pinned: &BTreeSet<usize>,
+) -> Vec<(i32, usize, usize)> {
+    let mut pairs = Vec::new();
+    for i in 0..rects.len() {
+        for j in 0..rects.len() {
+            let i_fixed = i < phys_count || pinned.contains(&i);
+            let j_fixed = j < phys_count || pinned.contains(&j);
+            if i == j || (i_fixed && j_fixed) {
+                continue;
+            }
+            let gap = rects[j].primary_start(axis) - rects[i].primary_end(axis);
+            if gap <= 0 {
+                continue;
+            }
+            let (c0, c1) = rects[i].cross_overlap(&rects[j], axis);
+            let cross_ov = c1 - c0;
+            let min_cross = 48
+                .min(rects[i].cross_len(axis))
+                .min(rects[j].cross_len(axis))
+                .max(1);
+            if cross_ov < min_cross {
+                continue;
+            }
+            let max_gap = if i >= phys_count && j >= phys_count {
+                rects[i].primary_len(axis) + rects[j].primary_len(axis)
+            } else {
+                256
+            };
+            if gap > max_gap {
+                continue;
+            }
+            let gap_start = rects[i].primary_end(axis);
+            let gap_end = rects[j].primary_start(axis);
+            let obstructed = (0..rects.len()).any(|k| {
+                if k == i || k == j {
+                    return false;
+                }
+                let r = &rects[k];
+                r.primary_start(axis) < gap_end
+                    && r.primary_end(axis) > gap_start
+                    && r.cross_start(axis) < c1
+                    && r.cross_start(axis) + r.cross_len(axis) > c0
+            });
+            if obstructed {
+                continue;
+            }
+            pairs.push((gap, i, j));
+        }
+    }
+    // Pop the smallest gap first, then break ties by rectangle index.
+    pairs.sort_unstable_by(|a, b| b.cmp(a));
+    pairs
+}
+
 /// Deterministically closes small dead corridors between edge-facing rectangles along `axis`
 /// while keeping physical monitors and explicitly detached panels fixed and preserving
 /// overlap, connectivity, and committed parent-edge invariants.
@@ -211,64 +269,12 @@ fn compact_axis(
     committed_edges: &[(usize, usize, EdgeSide)],
 ) {
     let max_steps = rects.len() * rects.len() + 4;
-    let mut tried: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut pairs = compaction_pairs(rects, phys_count, axis, pinned);
 
     for _ in 0..max_steps {
-        let mut best_pair: Option<(i32, usize, usize)> = None;
-        for i in 0..rects.len() {
-            for j in 0..rects.len() {
-                let i_fixed = i < phys_count || pinned.contains(&i);
-                let j_fixed = j < phys_count || pinned.contains(&j);
-                if i == j || (i_fixed && j_fixed) || tried.contains(&(i, j)) {
-                    continue;
-                }
-                let gap = rects[j].primary_start(axis) - rects[i].primary_end(axis);
-                if gap <= 0 {
-                    continue;
-                }
-                let (c0, c1) = rects[i].cross_overlap(&rects[j], axis);
-                let cross_ov = c1 - c0;
-                let min_cross = 48
-                    .min(rects[i].cross_len(axis))
-                    .min(rects[j].cross_len(axis))
-                    .max(1);
-                if cross_ov < min_cross {
-                    continue;
-                }
-                let max_gap = if i >= phys_count && j >= phys_count {
-                    rects[i].primary_len(axis) + rects[j].primary_len(axis)
-                } else {
-                    256
-                };
-                if gap > max_gap {
-                    continue;
-                }
-                let gap_start = rects[i].primary_end(axis);
-                let gap_end = rects[j].primary_start(axis);
-                let obstructed = (0..rects.len()).any(|k| {
-                    if k == i || k == j {
-                        return false;
-                    }
-                    let r = &rects[k];
-                    r.primary_start(axis) < gap_end
-                        && r.primary_end(axis) > gap_start
-                        && r.cross_start(axis) < c1
-                        && r.cross_start(axis) + r.cross_len(axis) > c0
-                });
-                if obstructed {
-                    continue;
-                }
-                let key = (gap, i, j);
-                if best_pair.is_none_or(|b| key < b) {
-                    best_pair = Some(key);
-                }
-            }
-        }
-
-        let Some((gap, i, j)) = best_pair else {
+        let Some((gap, i, j)) = pairs.pop() else {
             break;
         };
-        tried.insert((i, j));
 
         let left_cluster = rigid_cluster(rects, phys_count, pinned, i, axis);
         let right_cluster = rigid_cluster(rects, phys_count, pinned, j, axis);
@@ -365,7 +371,7 @@ fn compact_axis(
                 })
             {
                 *rects = trial;
-                tried.clear();
+                pairs = compaction_pairs(rects, phys_count, axis, pinned);
                 break;
             }
         }
