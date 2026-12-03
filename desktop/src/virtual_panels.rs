@@ -24,7 +24,8 @@ use std::{
 };
 use wayvr_ipc::frame::{
     HostMessage, PanelLayoutTarget, PhysicalMonitorInfo, VirtualCapabilities, VirtualPanelInfo,
-    VirtualState, VirtualTargetKind, VirtualTargets, VirtualWindowTarget, VirtualWorkspaceTarget,
+    VirtualPanelRestore, VirtualRestoreTarget, VirtualState, VirtualTargetKind, VirtualTargets,
+    VirtualWindowTarget, VirtualWorkspaceTarget,
     virtual_surface_id,
 };
 
@@ -37,6 +38,7 @@ pub enum Command {
         source: VirtualTargetKind,
         size: [u32; 2],
     },
+    Restore(VirtualPanelRestore),
     Close {
         surface: u32,
     },
@@ -78,6 +80,7 @@ enum PanelOwnership {
 
 struct ActivePanel {
     surface: u32,
+    restore_id: String,
     output_name: String,
     title: String,
     width: u32,
@@ -93,6 +96,22 @@ struct ActivePanel {
 
 impl ActivePanel {
     fn info(&self) -> VirtualPanelInfo {
+        let target = match &self.ownership {
+            PanelOwnership::Blank { .. } => Some(VirtualRestoreTarget::Blank),
+            PanelOwnership::Workspace { workspace_name, .. } if !workspace_name.is_empty() => {
+                Some(VirtualRestoreTarget::Workspace {
+                    name: workspace_name.clone(),
+                })
+            }
+            PanelOwnership::Window { app_id, title, .. } if !app_id.is_empty() => {
+                Some(VirtualRestoreTarget::Window {
+                    app_id: app_id.clone(),
+                    title: title.clone(),
+                })
+            }
+            _ => None,
+        };
+        let fit_to_window = self.fit.as_ref().map(|fit| fit.enabled);
         VirtualPanelInfo {
             surface: self.surface,
             output_name: self.output_name.clone(),
@@ -102,8 +121,14 @@ impl ActivePanel {
             logical_pos: self.logical_pos,
             logical_size: self.logical_size,
             scale: self.scale,
-            fit_to_window: self.fit.as_ref().map(|fit| fit.enabled),
+            fit_to_window,
             fit_status: self.fit.as_ref().and_then(|fit| fit.status.clone()),
+            restore: target.map(|target| VirtualPanelRestore {
+                id: self.restore_id.clone(),
+                target,
+                size: [self.width, self.height],
+                fit_to_window,
+            }),
         }
     }
 }
@@ -347,7 +372,61 @@ impl Worker {
     }
 
     fn handle_create(&mut self, source: VirtualTargetKind, size: [u32; 2]) {
-        self.create_panel(source, size, None);
+        self.create_panel(source, size, None, None);
+    }
+
+    fn restore_panel(&mut self, saved: VirtualPanelRestore) {
+        if !self.panels.values().any(|panel| panel.restore_id == saved.id) {
+            match self.resolve_restore_target(&saved) {
+                Ok(target) => self.create_panel(target, saved.size, None, Some(&saved)),
+                Err(error) => self.output.send(&HostMessage::Error(format!(
+                    "Could not restore a saved virtual panel: {error:#}"
+                ))),
+            }
+        }
+        self.output
+            .send(&HostMessage::VirtualPanelRestoreFinished(saved.id));
+    }
+
+    fn resolve_restore_target(&self, saved: &VirtualPanelRestore) -> Result<VirtualTargetKind> {
+        let backend = self
+            .backend
+            .as_ref()
+            .context("virtual panels are unavailable")?;
+        match &saved.target {
+            VirtualRestoreTarget::Blank => {
+                let [width, height] = saved.size;
+                Ok(VirtualTargetKind::Blank { width, height })
+            }
+            VirtualRestoreTarget::Workspace { name } => {
+                let workspace = backend
+                    .list_workspaces()?
+                    .into_iter()
+                    .find(|ws| ws.name == *name)
+                    .with_context(|| format!("workspace {name} isn't available"))?;
+                Ok(VirtualTargetKind::Workspace {
+                    id: workspace.id,
+                    name: workspace.name,
+                })
+            }
+            VirtualRestoreTarget::Window { app_id, title } => {
+                let mut matches = backend.list_windows()?.into_iter().filter(|window| {
+                    window.app_id == *app_id && (title.is_empty() || window.title == *title)
+                });
+                let window = matches
+                    .next()
+                    .with_context(|| format!("window {title:?} ({app_id}) isn't open"))?;
+                anyhow::ensure!(
+                    matches.next().is_none(),
+                    "more than one window matches {title:?} ({app_id})"
+                );
+                Ok(VirtualTargetKind::Window {
+                    address: window.address,
+                    title: window.title,
+                    app_id: window.app_id,
+                })
+            }
+        }
     }
 
     fn create_panel(
@@ -355,6 +434,7 @@ impl Worker {
         source: VirtualTargetKind,
         size: [u32; 2],
         detach: Option<detach::Creation>,
+        restore: Option<&VirtualPanelRestore>,
     ) {
         let Some(backend) = self.backend.clone() else {
             self.output.send(&HostMessage::Error(
@@ -380,7 +460,14 @@ impl Worker {
             VirtualTargetKind::Workspace { id, .. } => self.workspace_panel(*id),
         };
         if let Some(panel) = existing {
-            self.focus_panel(panel.surface);
+            if restore.is_none() {
+                self.focus_panel(panel.surface);
+            } else {
+                self.output.send(&HostMessage::Error(format!(
+                    "Could not restore a saved virtual panel: {} is already shared",
+                    panel.title
+                )));
+            }
             return;
         }
 
@@ -676,7 +763,9 @@ impl Worker {
             let fit = match &ownership {
                 PanelOwnership::Window { restore_tiled, .. } => {
                     let mut fit = sizing::FitWindow::default();
-                    fit.enabled = !restore_tiled;
+                    fit.enabled = restore
+                        .and_then(|saved| saved.fit_to_window)
+                        .unwrap_or(!restore_tiled);
                     Some(fit)
                 }
                 _ => None,
@@ -684,6 +773,10 @@ impl Worker {
 
             Ok(ActivePanel {
                 surface,
+                restore_id: restore.map_or_else(
+                    || uuid::Uuid::new_v4().to_string(),
+                    |saved| saved.id.clone(),
+                ),
                 output_name,
                 title,
                 width: actual_w,
@@ -1183,7 +1276,14 @@ fn run_worker(
             Command::RefreshTargets => worker.broadcast_targets(),
             Command::Detach(gesture) => worker.detach_gesture(gesture),
             Command::Create { source, size } => worker.handle_create(source, size),
-            Command::Close { surface } => worker.close_panel(surface, true, true),
+            Command::Restore(saved) => worker.restore_panel(saved),
+            Command::Close { surface } => {
+                if let Some(panel) = worker.panels.get(&surface) {
+                    let id = panel.restore_id.clone();
+                    worker.close_panel(surface, true, true);
+                    worker.output.send(&HostMessage::VirtualPanelForgotten(id));
+                }
+            }
             Command::Focus { surface } => worker.focus_panel(surface),
             Command::SetSizing {
                 surface,
@@ -1487,6 +1587,17 @@ mod tests {
         }
         shared.virtual_resize_ack.store(false, Ordering::Release);
 
+        let saved = lock(events_ref)
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                HostMessage::VirtualState(state) => state.panels.first()?.restore.clone(),
+                _ => None,
+            })
+            .expect("blank panel has a durable restore descriptor");
+        assert_eq!(saved.size, [1600, 900]);
+
         manager_ref.send(Command::Close {
             surface: surface_id,
         });
@@ -1503,7 +1614,10 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or(false);
-            if gone_in_state && guard.removed.contains(&surface_id) {
+            let forgotten = guard.messages.iter().any(|message| {
+                matches!(message, HostMessage::VirtualPanelForgotten(id) if id == &saved.id)
+            });
+            if gone_in_state && guard.removed.contains(&surface_id) && forgotten {
                 closed = true;
                 break;
             }
@@ -1511,6 +1625,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(closed, "expected virtual panel close and removal");
+
+        manager_ref.send(Command::Restore(saved.clone()));
+        manager_ref.send(Command::Restore(saved.clone()));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let restored_surface = loop {
+            let events = lock(events_ref);
+            let completions = events.messages.iter().filter(|message| {
+                matches!(message, HostMessage::VirtualPanelRestoreFinished(id) if id == &saved.id)
+            }).count();
+            if completions == 2 {
+                let panels = events.messages.iter().rev().find_map(|message| match message {
+                    HostMessage::VirtualState(state) => Some(&state.panels),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(panels.len(), 1, "restoring the same output twice is idempotent");
+                let panel = &panels[0];
+                assert_eq!(panel.restore.as_ref(), Some(&saved));
+                assert_ne!(panel.surface, surface_id);
+                if events.videos.contains(&panel.surface) {
+                    break panel.surface;
+                }
+            }
+            assert!(Instant::now() < deadline, "expected both restore requests to finish and the panel to stream");
+            drop(events);
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        manager_ref.send(Command::Close { surface: restored_surface });
 
         if std::env::var_os("FRAME_TEST_DETACH").is_some() {
             use wayvr_ipc::virtual_panel::{DetachGesture, DropEdge};

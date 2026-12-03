@@ -137,6 +137,7 @@ pub enum OverlayTask {
     ShowDashboard,
     /// Saves the overlay layout (the frame shell, after overlays were moved)
     SaveLayout,
+    RestoreVirtualPanels(u32),
     ShowHide,
     CleanupOverlays(OverlayCategory),
     GlobalChange(GlobalChange),

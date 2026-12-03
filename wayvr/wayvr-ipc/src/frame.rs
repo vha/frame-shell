@@ -50,6 +50,8 @@ pub enum HostMessage {
 	VirtualTargets(VirtualTargets),
 	/// Reveal the existing panel when its target is selected again.
 	RevealVirtualPanel(u32),
+	VirtualPanelRestoreFinished(String),
+	VirtualPanelForgotten(String),
 	VerifyVirtualResize {
 		surface: u32,
 		size: [u32; 2],
@@ -120,6 +122,7 @@ pub enum ShellMessage {
 		source: VirtualTargetKind,
 		size: [u32; 2],
 	},
+	RestoreVirtualPanel(VirtualPanelRestore),
 	CloseVirtualPanel {
 		surface: u32,
 	},
@@ -154,6 +157,8 @@ pub struct VirtualCapabilities {
 	pub window_follow: bool,
 	#[serde(default)]
 	pub detach_panel: bool,
+	#[serde(default)]
+	pub restore_panel: bool,
 	pub supported: bool,
 	pub compositor: String,
 	pub reason: Option<String>,
@@ -188,6 +193,22 @@ pub enum VirtualTargetKind {
 	},
 }
 
+/// A compositor target that can be resolved again after reconnecting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualRestoreTarget {
+	Blank,
+	Window { app_id: String, title: String },
+	Workspace { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualPanelRestore {
+	pub id: String,
+	pub target: VirtualRestoreTarget,
+	pub size: [u32; 2],
+	pub fit_to_window: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VirtualPanelInfo {
 	pub surface: u32,
@@ -203,6 +224,8 @@ pub struct VirtualPanelInfo {
 	pub fit_to_window: Option<bool>,
 	#[serde(default)]
 	pub fit_status: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub restore: Option<VirtualPanelRestore>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +385,7 @@ mod tests {
 			capabilities: VirtualCapabilities {
 				window_follow: true,
 				detach_panel: true,
+				restore_panel: true,
 				focus_panel: true,
 				resize_panel: true,
 				supported: true,
@@ -380,6 +404,12 @@ mod tests {
 				scale: 1.0,
 				fit_to_window: None,
 				fit_status: None,
+				restore: Some(VirtualPanelRestore {
+					id: "saved-panel".into(),
+					target: VirtualRestoreTarget::Blank,
+					size: [1920, 1080],
+					fit_to_window: None,
+				}),
 			}],
 			physical_monitors: vec![PhysicalMonitorInfo {
 				surface: Some(0),
@@ -444,6 +474,12 @@ mod tests {
 			ShellMessage::CloseVirtualPanel {
 				surface: VIRTUAL_SURFACE_BASE,
 			},
+			ShellMessage::RestoreVirtualPanel(VirtualPanelRestore {
+				id: "saved-panel".into(),
+				target: VirtualRestoreTarget::Workspace { name: "work".into() },
+				size: [1600, 900],
+				fit_to_window: None,
+			}),
 			ShellMessage::SyncPanelLayout {
 				logical_sizes: vec![(VIRTUAL_SURFACE_BASE, [1920, 1080])],
 				placements: vec![PanelLayoutTarget {

@@ -45,7 +45,7 @@ pub(crate) fn pc_stream(source: u32) -> serde_json::Value {
 }
 
 /// The WiVRn state for the dashboard, with the digits typed on the PIN pad added
-pub fn dashboard_state() -> Option<(u64, String, String)> {
+pub fn dashboard_state(restore_virtual_panels: bool) -> Option<(u64, String, String)> {
     if !EMBEDDED.load(Ordering::Relaxed) {
         return None;
     }
@@ -61,6 +61,7 @@ pub fn dashboard_state() -> Option<(u64, String, String)> {
         serde_json::from_str(&lobby).unwrap_or_else(|_| serde_json::json!({}));
     lobby = registry_lobby(lobby);
     lobby["pin_typed"] = typed.into();
+    lobby["restore_virtual_panels"] = restore_virtual_panels.into();
     let stream =
         crate::frame_hosts::background_source().map_or_else(|| serde_json::json!({}), pc_stream);
     Some((version, lobby.to_string(), stream.to_string()))

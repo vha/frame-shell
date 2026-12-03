@@ -21,5 +21,6 @@ gstreamer-video = "0.24"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uuid = { version = "1.19", features = ["v4"] }
 wayvr-ipc = { path = "../wayvr/wayvr-ipc", default-features = false, features = ["runtime"] }
 wlx-capture = { path = "../wayvr/wlx-capture", default-features = false, features = ["pipewire"] }

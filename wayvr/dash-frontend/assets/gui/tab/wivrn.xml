@@ -118,6 +118,8 @@
       <label text="${status_text}" size="15" wrap="1" width="100%" display="${show_status}" />
       <div flex_direction="column" gap="8" width="100%" display="${show_controls}">
         <CheckBox id="virtual_auto_sync" text="Auto-sync VR layout to desktop" />
+        <CheckBox id="virtual_auto_restore" text="Automatically restore virtual panels in the active set" />
+        <Button id="btn_virtual_restore" padding="8" display="${show_restore}"><label text="Restore saved panels" size="15" /></Button>
         <div id="virtual_active" flex_direction="column" gap="6" width="100%" />
         <label text="Add blank virtual panel" size="16" weight="bold" />
         <div gap="8" flex_wrap="wrap">

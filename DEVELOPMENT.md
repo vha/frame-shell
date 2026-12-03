@@ -73,6 +73,16 @@ Wayland display Lepton expects.
 
 ### PC keyboard controls for virtual panels
 
+WayVR sets save virtual panels with their source, output resolution, pose and visibility. When you
+select a set or reconnect its PC, Frame Shell recreates its missing panels up to the PC's panel limit.
+Existing virtual outputs stay alive across set switches. Closing a panel explicitly removes it from
+every set, while disconnecting keeps the saved entry.
+
+In the dashboard's PC tab, turn off **Automatically restore virtual panels in the active set** to
+restore on demand. **Restore saved panels** retries the active set for the selected PC. A workspace
+must still exist under the saved name. A window must be open and uniquely match its saved app ID and
+title. Open a missing app before retrying.
+
 Run `wayvrctl virtual-panel pick` in a PC terminal visible in the headset. The picker uses `fzf` for type-to-search,
 arrow keys, Enter and Escape. It offers active panel actions and blank, window and workspace shares, including a
 custom resolution. Bind free shortcuts in Hyprland Lua to open the picker and arm mouse drag.

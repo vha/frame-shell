@@ -42,6 +42,9 @@ use crate::{
     },
 };
 
+mod virtual_panels;
+use virtual_panels::VirtualPanels;
+
 pub const MAX_OVERLAY_SETS: usize = 6;
 pub const GLOBAL_SET: &str = "global";
 
@@ -68,6 +71,7 @@ pub struct OverlayWindowManager<T> {
     edit_mode: bool,
     dropped_overlays: VecDeque<OverlayWindowData<T>>,
     initialized: bool,
+    virtual_panels: VirtualPanels,
 }
 
 impl<T> OverlayWindowManager<T>
@@ -91,6 +95,7 @@ where
             edit_mode: false,
             dropped_overlays: VecDeque::with_capacity(8),
             initialized: false,
+            virtual_panels: VirtualPanels::default(),
         };
 
         if headless {
@@ -220,7 +225,7 @@ where
                 self.switch_or_toggle_set(app, set);
             }
             OverlayTask::SwitchSet(maybe_set) => {
-                self.switch_to_set(app, maybe_set, true);
+                self.switch_requested_set(app, maybe_set);
             }
             OverlayTask::ResetOverlay(sel) => {
                 if let Some(o) = self.mut_by_selector(&sel) {
@@ -280,6 +285,9 @@ where
                     o.config.active_state = Some(state);
                     if !had_live_transform {
                         o.config.reset(app, false);
+                        if crate::frame_shell::is_virtual_overlay_name(&o.config.name) {
+                            crate::frame_shell::mark_virtual_layout_dirty();
+                        }
                     }
                 } else {
                     // no saved state
@@ -310,6 +318,9 @@ where
                         log::error!("Could not save state: {e:?}");
                     }
                 }
+            }
+            OverlayTask::RestoreVirtualPanels(source) => {
+                self.request_virtual_restore(app, source);
             }
             OverlayTask::ShowDashboard => {
                 if let Some(overlay) =
@@ -606,6 +617,7 @@ impl<T> OverlayWindowManager<T> {
             false
         };
 
+        self.capture_virtual_panels();
         for set in &self.sets {
             let mut overlays: HashMap<_, _> = set
                 .overlays
@@ -637,6 +649,7 @@ impl<T> OverlayWindowManager<T> {
                 name: set.name.clone(),
                 overlays,
                 hidden_overlays,
+                virtual_panels: set.virtual_panels.clone(),
             };
             app.session.config.sets.push(serialized);
         }
@@ -681,6 +694,7 @@ impl<T> OverlayWindowManager<T> {
             name: GLOBAL_SET.into(),
             overlays: global_overlays,
             hidden_overlays: global_hidden,
+            virtual_panels: self.global_set.virtual_panels.clone(),
         });
 
         // BackendAttrib
@@ -756,6 +770,7 @@ impl<T> OverlayWindowManager<T> {
                 overlays,
                 inactive_overlays,
                 hidden_overlays,
+                virtual_panels: s.virtual_panels.clone(),
             });
         }
 
@@ -799,6 +814,7 @@ impl<T> OverlayWindowManager<T> {
             self.global_set.overlays = overlays;
             self.global_set.inactive_overlays = inactive_overlays;
             self.global_set.hidden_overlays = hidden_overlays;
+            self.global_set.virtual_panels = global_s.virtual_panels;
         } else {
             for (name, ows) in app.session.config.global_set.clone() {
                 let mut ows = ows.clone();
@@ -1242,7 +1258,18 @@ impl<T> OverlayWindowManager<T> {
             Some(set)
         };
 
-        self.switch_to_set(app, new_set, true);
+        self.switch_requested_set(app, new_set);
+    }
+
+    fn switch_requested_set(&mut self, app: &mut AppState, set: Option<usize>) {
+        let previous = self.current_set;
+        self.switch_to_set(app, set, true);
+        if self.current_set != previous && crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
+            crate::frame_shell::mark_layout_save_pending();
+            if self.current_set.is_some() {
+                crate::frame_shell::mark_virtual_layout_dirty();
+            }
+        }
     }
 
     fn toggle_keep_visible_when_hidden(
@@ -1508,6 +1535,9 @@ impl<T> OverlayWindowManager<T> {
     }
 
     fn sets_changed(&mut self, app: &mut AppState) {
+        if crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
+            crate::frame_shell::mark_layout_save_pending();
+        }
         let len = self.sets.len();
         for id in [self.watch_id, self.keyboard_id] {
             if let Some(o) = self.mut_by_id(id) {

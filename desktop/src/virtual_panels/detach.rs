@@ -137,7 +137,7 @@ impl Worker {
                     title: creation.window.title.clone(),
                     app_id: creation.window.app_id.clone(),
                 };
-                self.create_panel(target, creation.placement.size, Some(creation));
+                self.create_panel(target, creation.placement.size, Some(creation), None);
             }
         }
     }

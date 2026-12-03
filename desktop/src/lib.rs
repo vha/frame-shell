@@ -338,6 +338,9 @@ impl Host {
                 self.virtuals
                     .send(virtual_panels::Command::Create { source, size });
             }
+            ShellMessage::RestoreVirtualPanel(panel) => {
+                self.virtuals.send(virtual_panels::Command::Restore(panel));
+            }
             ShellMessage::CloseVirtualPanel { surface } => {
                 self.virtuals
                     .send(virtual_panels::Command::Close { surface });

@@ -453,7 +453,10 @@ fn take_due_layout_save(changed_ms: &AtomicU64, now_ms: u64, defer: bool) -> boo
     }
 }
 
-pub fn poll_surfaces(app: &mut AppState) {
+pub fn poll_surfaces<T>(
+    app: &mut AppState,
+    overlays: &mut crate::windowing::manager::OverlayWindowManager<T>,
+) {
     if !EMBEDDED.load(Ordering::Relaxed) {
         return;
     }
@@ -478,11 +481,13 @@ pub fn poll_surfaces(app: &mut AppState) {
         app.tasks
             .enqueue(TaskType::Overlay(OverlayTask::SaveLayout));
     }
+    overlays.process_virtual_panel_events();
     let retired_virtuals = std::mem::take(
         &mut *RETIRED_VIRTUALS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    overlays.retire_virtual_panels(&retired_virtuals);
     for name in retired_virtuals {
         app.session
             .config
@@ -614,19 +619,63 @@ pub fn poll_surfaces(app: &mut AppState) {
             )));
         }
     }
+    let virtual_hosts: BTreeMap<_, _> = crate::frame_host::sources()
+        .into_iter()
+        .filter_map(|(source, _)| {
+            let state = crate::frame_host::virtual_state(source)?;
+            Some((source, (crate::frame_hosts::identity_id(source), state)))
+        })
+        .collect();
+    for (&source, (pc, state)) in &virtual_hosts {
+        for panel in &state.panels {
+            if let Some(saved) = &panel.restore {
+                let name = virtual_overlay_name(source, panel.surface, &panel.output_name);
+                overlays.refresh_virtual_panel(&name, saved);
+            }
+        }
+        if let Some(pc) = pc {
+            overlays.restore_virtual_panels(app, source, pc, state);
+        }
+    }
+
     for (&key, surface) in surfaces()
         .iter_mut()
         .filter(|(_, surface)| surface.registered && surface.spawned != run)
     {
-        surface.spawned = run;
         let name = surface.name.clone();
         let source = (key >> 32) as u32;
+        // The stream and control messages can arrive in either order. Wait for
+        // the descriptor before choosing which set and pose to spawn into.
+        let (global, show_on_spawn) = if surface.virtual_panel {
+            let Some((pc, state)) = virtual_hosts.get(&source) else {
+                continue;
+            };
+            let Some(panel) = state.panels.iter().find(|panel| panel.surface == key as u32) else {
+                continue;
+            };
+            if let Some(saved) = &panel.restore {
+                let Some(pc) = pc else {
+                    continue;
+                };
+                overlays.prepare_virtual_panel(&name, pc.clone(), saved.clone())
+            } else {
+                (false, true)
+            }
+        } else {
+            (false, true)
+        };
+        surface.spawned = run;
         let spawn = crate::frame_host::take_detach_placement(source, key as u32)
             .map_or(SpawnPos::Spread, |placement| SpawnPos::Detached(source, key as u32, placement));
         app.tasks.enqueue(TaskType::Overlay(OverlayTask::Spawn(
             OverlaySelector::Name(name.clone()),
             spawn,
-            Box::new(move |app| Some(desktop_overlay(name, key, app))),
+            Box::new(move |app| {
+                let mut overlay = desktop_overlay(name, key, app);
+                overlay.global = global;
+                overlay.show_on_spawn = show_on_spawn;
+                Some(overlay)
+            }),
         )));
     }
 }

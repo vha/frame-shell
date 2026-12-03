@@ -59,6 +59,7 @@ pub struct Host {
 	pub virtual_state: Value,
 	pub virtual_targets: Value,
 	pub virtual_auto_sync: bool,
+	pub restore_virtual_panels: bool,
 }
 
 /// The WiVRn client's lobby and stream state, parsed
@@ -119,6 +120,10 @@ impl WivrnState {
 					virtual_state,
 					virtual_targets,
 					virtual_auto_sync,
+					restore_virtual_panels: lobby
+						.get("restore_virtual_panels")
+						.and_then(Value::as_bool)
+						.unwrap_or(true),
 				}
 			})
 			.collect();
@@ -525,6 +530,8 @@ impl<T> TabWivrn<T> {
 			params.insert("show_controls", "none");
 			params.insert("status_text", reason);
 		}
+		let can_restore = flag(&host.virtual_state["capabilities"], "restore_panel");
+		params.insert("show_restore", if can_restore { "flex" } else { "none" });
 		let section = self.template(layout, globals, "VirtualPanelsSection", self.id_virtual_panels, params)?;
 		if !supported {
 			return Ok(());
@@ -541,6 +548,16 @@ impl<T> TabWivrn<T> {
 			tasks.push(Task::Command(format!("virtual_auto_sync {}", u8::from(event.checked))));
 			Ok(())
 		}));
+		let checkbox = self.cells[section].fetch_component_as::<ComponentCheckbox>("virtual_auto_restore")?;
+		checkbox.set_checked(&mut layout.common(), host.restore_virtual_panels);
+		let tasks = self.tasks.clone();
+		checkbox.on_toggle(Box::new(move |_, event| {
+			tasks.push(Task::Command(format!("virtual_auto_restore {}", u8::from(event.checked))));
+			Ok(())
+		}));
+		self.button(section, "btn_virtual_restore")?.on_click(
+			self.tasks.get_button_click_callback(Task::Command(format!("virtual_restore {source}"))),
+		);
 
 		let active_parent = self.cells[section].get_widget_id("virtual_active")?;
 		for panel in panels {

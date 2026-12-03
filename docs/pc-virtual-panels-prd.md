@@ -75,7 +75,7 @@ When a user grabs a virtual panel in VR and places it **above** their primary mo
    - **`Blank` / `Window` panels:** Return any windows on the panel's dedicated workspace back to a physical monitor (without stealing focus unnecessarily), then remove `FRAME-V*`.
    - **`Workspace` panels:** Move the workspace back to its original physical monitor (fallback: primary physical monitor), then remove `FRAME-V*`.
 3. **App exit on PC:** If the user quits the popped-out application directly on the PC, a `Window`-backed panel automatically closes (evacuating any other windows on it and removing `FRAME-V*`); `Workspace` and `Blank` panels remain open until explicitly closed.
-4. The headset drops the transient `DesktopOverlay` without persisting it to `frame-shell-screens`. Physical monitors remain in their original positions.
+4. The headset drops the transient `DesktopOverlay` without persisting it to `frame-shell-screens`. The WayVR set keeps a restore descriptor on disconnect and removes it when the user explicitly closes the panel. Physical monitors remain in their original positions.
 
 ### Flow E (Phase 5 Stretch): Gaze-Guided Cursor Warp
 1. Using Frame Shell's calibrated `app.input_state.eye_gaze` ([`wayvr/wayvr/src/backend/openxr/input.rs`](../wayvr/wayvr/src/backend/openxr/input.rs), [`wayvr/wayvr/src/eye_calibration.rs`](../wayvr/wayvr/src/eye_calibration.rs)), the user looks at a far virtual panel and taps a dedicated key/chord.
@@ -255,7 +255,7 @@ Today, [`desktop/src/capture.rs`](../desktop/src/capture.rs) (lines 94–112) cr
 #### Overlay Lifecycle, Hiding & Input (`wayvr/wayvr/src/frame_shell/desktops.rs`)
 - Virtual panels (`surface >= VIRTUAL_SURFACE_BASE`) are **transient**:
   - Do **not** register them in `frame_hosts::monitor()` / `~/.config/wayvr/frame-shell-screens` (otherwise disconnected virtual panels would spawn dead placeholders on next boot).
-  - Instead, identify them by `"pc-virtual-<source>-<surface> <output_name>"` (or similar stable non-persisted key) and remove their `DesktopOverlay` via `OverlayTask::DropImmediate` + clean up `app.session.config.attribs` on close/disconnect.
+  - Identify live overlays by `"pc-virtual-<source>-<surface> <output_name>"` and remove them via `OverlayTask::DropImmediate` on close/disconnect. WayVR sets save their layout under the host's durable panel ID and bind it to a new live overlay after restoration.
 - **Hiding & overlay scale separation:**
   - Hiding a virtual panel (or switching overlay sets) sends `DesktopVisibility { visible: false }`, which pauses host capture/encoding only; the compositor output and 2D layout remain intact. (**Keep visible when hidden** simply keeps the overlay active and streaming across set switches.)
   - Scaling a panel in WayVR edit mode only resizes its 3D quad in meters and does **not** change Hyprland's output mode or logical pixel dimensions.

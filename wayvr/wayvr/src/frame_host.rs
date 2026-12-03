@@ -25,6 +25,12 @@ pub enum IpcEvent {
     Disconnected(u32),
 }
 
+pub enum VirtualPanelEvent {
+    RestoreFinished(u32, String),
+    Forgotten(String, String),
+    Disconnected(u32),
+}
+
 /// One connected PC
 struct Pc {
     games: Option<(Instant, Vec<String>)>,
@@ -51,6 +57,7 @@ struct State {
     errors: VecDeque<String>,
     notifications: VecDeque<Notification>,
     virtual_reveals: Vec<(u32, u32)>,
+    virtual_panel_events: Vec<VirtualPanelEvent>,
     window_moves: Vec<WindowMove>,
     ipc: VecDeque<IpcEvent>,
 }
@@ -62,6 +69,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     errors: VecDeque::new(),
     notifications: VecDeque::new(),
     virtual_reveals: Vec::new(),
+    virtual_panel_events: Vec::new(),
     window_moves: Vec::new(),
     ipc: VecDeque::new(),
 });
@@ -238,6 +246,14 @@ pub fn receive(source: u32, data: &[u8]) {
                 state.virtual_reveals.push((source, surface));
             }
         }
+        HostMessage::VirtualPanelRestoreFinished(id) => {
+            state.virtual_panel_events.push(VirtualPanelEvent::RestoreFinished(source, id));
+        }
+        HostMessage::VirtualPanelForgotten(id) => {
+            if let Some(pc) = crate::frame_hosts::identity_id(source) {
+                state.virtual_panel_events.push(VirtualPanelEvent::Forgotten(pc, id));
+            }
+        }
         HostMessage::VirtualTargets(targets) => {
             if pc.virtual_targets.as_ref() != Some(&targets) {
                 pc.virtual_targets = Some(targets);
@@ -360,6 +376,7 @@ pub fn disconnected(source: u32) {
         IpcEvent::Disconnected(_) => true,
     });
     state.ipc.push_back(IpcEvent::Disconnected(source));
+    state.virtual_panel_events.push(VirtualPanelEvent::Disconnected(source));
 }
 
 /// Sends a PC its desktop stream settings when they changed
@@ -400,6 +417,10 @@ pub fn virtual_state(source: u32) -> Option<VirtualState> {
         .pcs
         .get(&source)
         .and_then(|pc| pc.virtual_state.clone())
+}
+
+pub fn take_virtual_panel_events() -> Vec<VirtualPanelEvent> {
+    std::mem::take(&mut state().virtual_panel_events)
 }
 
 pub fn virtual_targets(source: u32) -> Option<VirtualTargets> {
