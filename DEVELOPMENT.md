@@ -42,6 +42,7 @@ flake's `xrizer` (the Frame's controller patches), `steamPackage` to start Steam
 `wayvrctl` is the PC-side WayVR IPC client from this tree; the installer also links it into `~/.local/bin` on the headset, where
 `wayvrctl apps` lists what runs on the headset and on each PC (the keyboard's top row). Patches for upstream packages
 are in `nix/`.
+`just build-host` refreshes `out/host/wayvrctl/bin/wayvrctl` for PC shortcuts.
 
 The headset's "Desktop" app (WayVR's launcher) is SteamOS's nested Plasma (`steamos-nested-desktop`, as in
 SteamVR) in a WayVR window. It is registered in memory by the shell and uses WayVR's normal app launch path.
@@ -81,8 +82,12 @@ every set, while disconnecting keeps the saved entry.
 
 In the dashboard's PC tab, turn off **Automatically restore virtual panels in the active set** to
 restore on demand. **Restore saved panels** restores the active set for the selected PC. A workspace
-must still exist under the saved name. A window must be open and uniquely match its saved app ID and
-title. If restoration fails, Frame Shell removes that saved panel from every set.
+must still exist under the saved name. A window share first looks for the original window in the
+same compositor session. Otherwise it matches the app ID and title, preferring the original
+workspace and then the most recently focused window. If there is no match, Frame Shell restores
+and remembers a blank output at the saved size and position. If restoration fails, Frame Shell
+removes that saved panel from every set.
+Replacement windows start in **Fixed resolution** to keep their saved output size.
 
 Run `wayvrctl virtual-panel pick` in a PC terminal visible in the headset. The picker uses `fzf` for type-to-search,
 arrow keys, Enter and Escape. It offers active panel actions and blank, window and workspace shares, including a
@@ -103,7 +108,8 @@ Shift to apply zoom.
 Right-drag a physical monitor to resize its VR panel live. Drag right or down to enlarge it, or left or up to
 shrink it. The panel keeps its aspect ratio and the monitor keeps its desktop resolution.
 Right-drag a virtual output to resize its resolution. The VR outline previews its new width and height.
-A resized window share uses **Fixed resolution**.
+A resized window share uses **Fixed resolution**. Press Delete while a virtual output is armed
+and no mouse button is held to close it and remove it from its saved sets.
 Release the mouse button to commit. Escape cancels. The outline disappears when the gesture ends, and you can
 press the shortcut again as soon as you release. To target a different virtual panel from the output under
 the cursor, choose the panel in the picker and select **Drag with mouse**. The capture arms before the mouse press.

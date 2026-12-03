@@ -214,6 +214,8 @@ pub struct SavedVirtualPanel {
 	pub panel: wayvr_ipc::frame::VirtualPanelRestore,
 	pub state: crate::windowing::OverlayWindowState,
 	pub visible: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reference_long_edge: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Eq, PartialEq, EnumString, VariantNames, AsRefStr)]

@@ -50,6 +50,7 @@ pub struct WindowInfo {
     pub floating: bool,
     pub fullscreen: bool,
     pub pinned: bool,
+    pub focus_history_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +87,7 @@ pub fn normalize_window_address(addr: &str) -> String {
 pub trait CompositorBackend: Send + Sync {
     #[allow(dead_code)]
     fn name(&self) -> &'static str;
+    fn session_id(&self) -> Option<&str>;
     fn list_monitors(&self) -> Result<Vec<MonitorGeometry>>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>>;
     fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>>;

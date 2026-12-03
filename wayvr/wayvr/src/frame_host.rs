@@ -10,7 +10,7 @@ use std::{
 use wayvr_ipc::{
     frame::{
         CaptureStatus, DesktopSettings, HostMessage, Notification, RuntimeClient, SessionFrame,
-        ShellMessage, VirtualState, VirtualTargets,
+        ShellMessage, VirtualPanelRestore, VirtualState, VirtualTargets,
     },
     packet_client::PacketClient,
     virtual_panel::DetachPlacement,
@@ -29,7 +29,7 @@ pub enum VirtualPanelEvent {
     RestoreFinished {
         source: u32,
         id: String,
-        restored: bool,
+        restored: Option<VirtualPanelRestore>,
     },
     Forgotten(String, String),
     Disconnected(u32),
@@ -252,10 +252,11 @@ pub fn receive(source: u32, data: &[u8]) {
         }
         HostMessage::VirtualPanelRestoreFinished(id) => {
             // The host publishes the new panel in VirtualState before acknowledging a restore.
-            let restored = pc.virtual_state.as_ref().is_some_and(|state| {
-                state.panels.iter().any(|panel| {
-                    panel.restore.as_ref().is_some_and(|saved| saved.id == id)
-                })
+            let restored = pc.virtual_state.as_ref().and_then(|state| {
+                state.panels.iter()
+                    .filter_map(|panel| panel.restore.as_ref())
+                    .find(|saved| saved.id == id)
+                    .cloned()
             });
             state.virtual_panel_events.push(VirtualPanelEvent::RestoreFinished {
                 source,

@@ -61,6 +61,10 @@ pub(crate) fn handle_request<T: Default>(
             super::drag_edit::finish(app, overlays, connection, commit)?;
             return Ok(Response::Accepted);
         }
+        Request::CloseDraggedPanel => {
+            super::drag_edit::close(app, overlays, connection)?;
+            return Ok(Response::Accepted);
+        }
         Request::Detach(ref gesture) => {
             let source = app.ipc_server.remote_source(connection).ok_or("Use this command on the PC running Hyprland.")?;
             if !frame_host::virtual_state(source).is_some_and(|state| state.capabilities.detach_panel) {
@@ -102,6 +106,7 @@ pub(crate) fn handle_request<T: Default>(
         | Request::BeginDragAtOutput { .. }
         | Request::DragMotion { .. }
         | Request::DragResize { .. }
+        | Request::CloseDraggedPanel
         | Request::Detach(_)
         | Request::EndDrag { .. } => unreachable!(),
         Request::BeginDrag { surface, .. } => {

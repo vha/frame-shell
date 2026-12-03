@@ -7,7 +7,8 @@ mod window_follow;
 use crate::{
     Output, Shared, capture,
     compositor::{
-        self, CompositorBackend, CompositorEvent, MonitorGeometry, normalize_window_address,
+        self, CompositorBackend, CompositorEvent, MonitorGeometry, WindowInfo,
+        normalize_window_address,
         wlr_output::OutputConfigUpdate,
     },
     wayland_capture,
@@ -25,7 +26,7 @@ use std::{
 use wayvr_ipc::frame::{
     HostMessage, PanelLayoutTarget, PhysicalMonitorInfo, VirtualCapabilities, VirtualPanelInfo,
     VirtualPanelRestore, VirtualRestoreTarget, VirtualState, VirtualTargetKind, VirtualTargets,
-    VirtualWindowTarget, VirtualWorkspaceTarget,
+    VirtualWindowTarget, VirtualWorkspaceTarget, WindowRestoreHint,
     virtual_surface_id,
 };
 
@@ -66,6 +67,7 @@ enum PanelOwnership {
         address: String,
         title: String,
         app_id: String,
+        restore_hint: Option<WindowRestoreHint>,
         panel_workspace_id: i32,
         return_workspace_id: i32,
         return_monitor: String,
@@ -103,10 +105,11 @@ impl ActivePanel {
                     name: workspace_name.clone(),
                 })
             }
-            PanelOwnership::Window { app_id, title, .. } if !app_id.is_empty() => {
+            PanelOwnership::Window { app_id, title, restore_hint, .. } if !app_id.is_empty() => {
                 Some(VirtualRestoreTarget::Window {
                     app_id: app_id.clone(),
                     title: title.clone(),
+                    hint: restore_hint.clone(),
                 })
             }
             _ => None,
@@ -375,9 +378,9 @@ impl Worker {
         self.create_panel(source, size, None, None);
     }
 
-    fn restore_panel(&mut self, saved: VirtualPanelRestore) {
+    fn restore_panel(&mut self, mut saved: VirtualPanelRestore) {
         if !self.panels.values().any(|panel| panel.restore_id == saved.id) {
-            match self.resolve_restore_target(&saved) {
+            match self.resolve_restore_target(&mut saved) {
                 Ok(target) => self.create_panel(target, saved.size, None, Some(&saved)),
                 Err(error) => eprintln!("Could not restore saved virtual panel {}: {error:#}", saved.id),
             }
@@ -386,7 +389,7 @@ impl Worker {
             .send(&HostMessage::VirtualPanelRestoreFinished(saved.id));
     }
 
-    fn resolve_restore_target(&self, saved: &VirtualPanelRestore) -> Result<VirtualTargetKind> {
+    fn resolve_restore_target(&self, saved: &mut VirtualPanelRestore) -> Result<VirtualTargetKind> {
         let backend = self
             .backend
             .as_ref()
@@ -407,17 +410,23 @@ impl Worker {
                     name: workspace.name,
                 })
             }
-            VirtualRestoreTarget::Window { app_id, title } => {
-                let mut matches = backend.list_windows()?.into_iter().filter(|window| {
-                    window.app_id == *app_id && (title.is_empty() || window.title == *title)
-                });
-                let window = matches
-                    .next()
-                    .with_context(|| format!("window {title:?} ({app_id}) isn't open"))?;
-                anyhow::ensure!(
-                    matches.next().is_none(),
-                    "more than one window matches {title:?} ({app_id})"
-                );
+            VirtualRestoreTarget::Window { app_id, title, hint } => {
+                let mut windows = backend.list_windows()?;
+                windows.retain(|window| self.window_panel(&window.address).is_none());
+                let Some((window, original)) = match_saved_window(
+                    windows,
+                    app_id,
+                    title,
+                    hint.as_ref(),
+                    backend.session_id(),
+                ) else {
+                    let [width, height] = saved.size;
+                    return Ok(VirtualTargetKind::Blank { width, height });
+                };
+                if !original {
+                    // A replacement may be much larger than the saved panel.
+                    saved.fit_to_window = Some(false);
+                }
                 Ok(VirtualTargetKind::Window {
                     address: window.address,
                     title: window.title,
@@ -538,12 +547,18 @@ impl Worker {
                     } else {
                         output_name.clone()
                     };
+                    let restore_hint = backend.session_id().map(|session| WindowRestoreHint {
+                        compositor_session: session.to_owned(),
+                        address: norm.clone(),
+                        workspace: win.workspace_name,
+                    });
                     (
                         label,
                         PanelOwnership::Window {
                             address: norm,
                             title: win.title,
                             app_id: win.app_id,
+                            restore_hint,
                             panel_workspace_id: -1,
                             return_workspace_id: return_ws,
                             return_monitor,
@@ -643,6 +658,7 @@ impl Worker {
                         address,
                         title,
                         app_id,
+                        restore_hint,
                         return_workspace_id,
                         return_monitor,
                         restore_tiled,
@@ -676,6 +692,7 @@ impl Worker {
                             address,
                             title,
                             app_id,
+                            restore_hint,
                             panel_workspace_id: default_ws_id,
                             return_workspace_id,
                             return_monitor,
@@ -1174,6 +1191,38 @@ impl Worker {
     }
 }
 
+fn match_saved_window(
+    mut windows: Vec<WindowInfo>,
+    app_id: &str,
+    title: &str,
+    hint: Option<&WindowRestoreHint>,
+    session_id: Option<&str>,
+) -> Option<(WindowInfo, bool)> {
+    windows.retain(|window| window.app_id == app_id);
+    if let Some(hint) = hint
+        && Some(hint.compositor_session.as_str()) == session_id
+        && let Some(index) = windows.iter().position(|window| window.address == hint.address)
+    {
+        return Some((windows.swap_remove(index), true));
+    }
+
+    if title.is_empty() {
+        return (windows.len() == 1).then(|| (windows.swap_remove(0), false));
+    }
+
+    windows
+        .into_iter()
+        .filter(|window| window.title == title)
+        .min_by(|a, b| {
+            let rank = |window: &WindowInfo| {
+                let workspace_matches = hint.is_some_and(|hint| window.workspace_name == hint.workspace);
+                (!workspace_matches, window.focus_history_id.unwrap_or(u32::MAX))
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.address.cmp(&b.address))
+        })
+        .map(|window| (window, false))
+}
+
 fn preserve_cursor(
     backend: &dyn CompositorBackend,
     monitor: &MonitorGeometry,
@@ -1313,6 +1362,71 @@ fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_disambiguates_identically_titled_windows() {
+        let recent = WindowInfo {
+            address: "0x11".into(),
+            title: "Same tab".into(),
+            app_id: "browser".into(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            monitor_id: 0,
+            monitor_name: "DP-1".into(),
+            mapped: true,
+            hidden: false,
+            pos: [0, 0],
+            size: [1280, 720],
+            floating: false,
+            fullscreen: false,
+            pinned: false,
+            focus_history_id: Some(0),
+        };
+        let original_workspace = WindowInfo {
+            address: "0x20".into(),
+            workspace_name: "work".into(),
+            focus_history_id: Some(3),
+            ..recent.clone()
+        };
+        let original = WindowInfo {
+            title: "Changed tab".into(),
+            ..original_workspace.clone()
+        };
+        let hint = WindowRestoreHint {
+            compositor_session: "hypr-session".into(),
+            address: original.address.clone(),
+            workspace: original.workspace_name.clone(),
+        };
+
+        assert_eq!(
+            match_saved_window(
+                vec![recent.clone(), original.clone()],
+                "browser", "Same tab", Some(&hint), Some("hypr-session"),
+            ),
+            Some((original.clone(), true))
+        );
+        assert_eq!(
+            match_saved_window(
+                vec![recent.clone(), original],
+                "browser", "Same tab", Some(&hint), Some("new-session"),
+            ),
+            Some((recent.clone(), false))
+        );
+        assert_eq!(
+            match_saved_window(
+                vec![recent.clone(), original_workspace.clone()],
+                "browser", "Same tab", Some(&hint), Some("new-session"),
+            ),
+            Some((original_workspace.clone(), false))
+        );
+        assert_eq!(
+            match_saved_window(
+                vec![original_workspace, recent.clone()],
+                "browser", "Same tab", None, Some("new-session"),
+            ),
+            Some((recent, false))
+        );
+    }
     use crate::lock;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -1622,27 +1736,39 @@ mod tests {
             target: VirtualRestoreTarget::Window {
                 app_id: "frame-test-missing-window".into(),
                 title: "Closed tab".into(),
+                hint: None,
             },
             size: [1280, 720],
             fit_to_window: Some(false),
         }));
         let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
+        let fallback_surface = loop {
             let events = lock(events_ref);
             let messages = &events.messages[first_message..];
             assert!(!messages.iter().any(|message| matches!(message, HostMessage::Error(_))));
-            if messages.iter().any(|message| {
+            if let Some(ack) = messages.iter().position(|message| {
                 matches!(message, HostMessage::VirtualPanelRestoreFinished(id) if id == missing_id)
             }) {
-                assert!(!messages.iter().any(|message| {
-                    matches!(message, HostMessage::VirtualState(state) if !state.panels.is_empty())
-                }));
-                break;
+                let panel = messages[..ack].iter().rev().find_map(|message| match message {
+                    HostMessage::VirtualState(state) => state.panels.first(),
+                    _ => None,
+                }).expect("the blank fallback is published before restore finishes");
+                assert_eq!(
+                    panel.restore,
+                    Some(VirtualPanelRestore {
+                        id: missing_id.into(),
+                        target: VirtualRestoreTarget::Blank,
+                        size: [1280, 720],
+                        fit_to_window: None,
+                    })
+                );
+                break panel.surface;
             }
             assert!(Instant::now() < deadline, "missing window restore was not acknowledged");
             drop(events);
             std::thread::sleep(Duration::from_millis(30));
-        }
+        };
+        manager_ref.send(Command::Close { surface: fallback_surface });
 
         manager_ref.send(Command::Restore(saved.clone()));
         manager_ref.send(Command::Restore(saved.clone()));
@@ -1967,6 +2093,44 @@ mod tests {
                 assert!(Instant::now() < deadline, "test window never mapped");
                 std::thread::sleep(Duration::from_millis(25));
             };
+            backend.set_window_floating(&window.address, true).unwrap();
+            let restore_id = "replacement-keeps-saved-size";
+            manager_ref.send(Command::Restore(VirtualPanelRestore {
+                id: restore_id.into(),
+                target: VirtualRestoreTarget::Window {
+                    app_id: window.app_id.clone(),
+                    title: window.title.clone(),
+                    hint: None,
+                },
+                size: [800, 600],
+                fit_to_window: Some(true),
+            }));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let replacement = loop {
+                let events = lock(events_ref);
+                let panel = events.messages.iter().rev().find_map(|msg| match msg {
+                    HostMessage::VirtualState(state) => state.panels.first(),
+                    _ => None,
+                });
+                if let Some(panel) = panel
+                    && panel.restore.as_ref().is_some_and(|saved| saved.id == restore_id)
+                    && events.videos.contains(&panel.surface)
+                {
+                    assert_eq!([panel.width, panel.height], [800, 600]);
+                    assert_eq!(panel.fit_to_window, Some(false));
+                    break panel.surface;
+                }
+                assert!(Instant::now() < deadline, "replacement window never streamed");
+                drop(events);
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            manager_ref.send(Command::Close { surface: replacement });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !lock(events_ref).removed.contains(&replacement) {
+                assert!(Instant::now() < deadline, "replacement output did not close");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            backend.set_window_floating(&window.address, window.floating).unwrap();
             let last_surface = lock(events_ref).surfaces.iter().copied().max().unwrap();
             manager_ref.send(Command::Create {
                 source: VirtualTargetKind::Window {

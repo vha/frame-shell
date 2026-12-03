@@ -397,7 +397,7 @@ async fn drag(state: &mut WayVRClientState, explicit: Option<(u32, u32)>, gain: 
     let mut armed = false;
     let mut motion_error = None;
     while let Ok(request) = rx.recv().await {
-        let ends_drag = matches!(request, Request::EndDrag { .. });
+        let ends_drag = matches!(request, Request::EndDrag { .. } | Request::CloseDraggedPanel);
         if let Err(err) = accept(state, request).await {
             motion_error = Some(err);
             rx.close();

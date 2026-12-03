@@ -215,6 +215,7 @@ struct Surface {
     connector: String,
     registered: bool,
     virtual_panel: bool,
+    initial_long_edge: Option<std::num::NonZeroU32>,
     /// Latest decoded frame from the client's V4L2 decoder, with its own reference to the DMA-buf
     frame: Option<(DesktopFrame, OwnedFd)>,
     /// `RUN` the overlay was spawned in

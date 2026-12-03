@@ -12,6 +12,8 @@ pub const MAX_MESSAGE: usize = 256 * 1024;
 pub const VIRTUAL_SURFACE_BASE: u32 = 1 << 31;
 /// Highest valid virtual surface ID so `video_shard::desktop_streams (0x100) + surface` cannot overflow `u32`.
 pub const VIRTUAL_SURFACE_MAX: u32 = 0xFFFF_FEFF;
+/// Connector prefix for virtual outputs managed by Frame Shell.
+pub const VIRTUAL_OUTPUT_PREFIX: &str = "FRAME-V";
 /// Advertise no policy limit while older clients still expect a numeric maximum.
 pub const UNLIMITED_VIRTUAL_PANELS: u32 = u32::MAX;
 
@@ -200,8 +202,20 @@ pub enum VirtualTargetKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualRestoreTarget {
 	Blank,
-	Window { app_id: String, title: String },
+	Window {
+		app_id: String,
+		title: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		hint: Option<WindowRestoreHint>,
+	},
 	Workspace { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRestoreHint {
+	pub compositor_session: String,
+	pub address: String,
+	pub workspace: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

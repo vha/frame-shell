@@ -19,11 +19,15 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport, wp_viewporter},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
-use wayvr_ipc::virtual_panel::Request;
+use wayvr_ipc::{
+    frame::{VIRTUAL_OUTPUT_PREFIX, is_virtual_surface},
+    virtual_panel::Request,
+};
 
 type Constraints = zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 const MOVE_BUTTON: u32 = 272;
 const RESIZE_BUTTON: u32 = 273;
+const DELETE_KEY: u32 = 111;
 const SCROLL_SETTLE: Duration = Duration::from_millis(750);
 
 enum ScrollGesture {
@@ -55,6 +59,9 @@ struct Capture {
     scale_steps: f64,
     cancel: Option<Instant>,
     completed: Option<bool>,
+    can_close: bool,
+    delete_down: bool,
+    close_requested: bool,
 }
 
 impl Capture {
@@ -116,6 +123,19 @@ impl Capture {
             self.cancel.get_or_insert_with(Instant::now);
         } else {
             self.completed = Some(false);
+        }
+    }
+
+    fn set_delete(&mut self, down: bool) {
+        let held = std::mem::replace(&mut self.delete_down, down);
+        if self.can_close
+            && held
+            && !down
+            && self.button_down.is_none()
+            && self.completed.is_none()
+            && self.cancel.is_none()
+        {
+            self.close_requested = true;
         }
     }
 }
@@ -281,6 +301,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Capture {
                 let down = key_state == wl_keyboard::KeyState::Pressed;
                 match key {
                     1 if down => state.cancel(), // Escape
+                    DELETE_KEY => state.set_delete(down),
                     42 => state.set_shift(0, down),
                     54 => state.set_shift(1, down),
                     29 => state.ctrls[0] = down,
@@ -319,6 +340,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Capture {
                         && state.button_down.is_none()
                         && state.unheld_scroll.is_none()
                         && state.completed.is_none()
+                        && !state.close_requested
                         && let (Some(constraints), Some(surface)) =
                             (&state.constraints, &state.surface) =>
                 {
@@ -401,7 +423,14 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>, begin: Request) ->
     let conn = Connection::connect_to_env().context("Connect to the PC's Wayland session")?;
     let (globals, mut queue) = registry_queue_init::<Capture>(&conn)?;
     let qh = queue.handle();
-    let mut state = Capture::default();
+    let mut state = Capture {
+        can_close: match &begin {
+            Request::BeginDrag { surface, .. } => is_virtual_surface(*surface),
+            Request::BeginDragAtOutput { output } => output.starts_with(VIRTUAL_OUTPUT_PREFIX),
+            _ => false,
+        },
+        ..Default::default()
+    };
 
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
@@ -492,6 +521,10 @@ pub fn run(output: &str, gain: f64, sender: &Sender<Request>, begin: Request) ->
                 break false;
             }
             cancelled = true;
+        }
+        if begin.is_none() && state.close_requested && state.completed.is_none() {
+            let _ = sender.send_blocking(Request::CloseDraggedPanel);
+            break false;
         }
         if state.pending != [0.0; 3] || state.scale_steps != 0.0 {
             last_activity = Instant::now();
@@ -601,6 +634,28 @@ mod tests {
         assert_eq!(capture.scale_steps, 0.5);
         capture.set_shift(1, false);
         assert_eq!(capture.completed, Some(true));
+    }
+
+    #[test]
+    fn delete_closes_only_an_armed_virtual_output() {
+        let mut capture = Capture::default();
+        capture.set_delete(true);
+        capture.set_delete(false);
+        assert!(!capture.close_requested);
+
+        capture.can_close = true;
+        capture.button_down = Some(RESIZE_BUTTON);
+        capture.set_delete(true);
+        capture.set_delete(false);
+        assert!(!capture.close_requested);
+
+        capture.button_down = None;
+        capture.set_delete(false);
+        assert!(!capture.close_requested);
+        capture.set_delete(true);
+        assert!(!capture.close_requested);
+        capture.set_delete(false);
+        assert!(capture.close_requested);
     }
 
     #[test]

@@ -72,6 +72,8 @@ struct HyprClient {
     class: String,
     #[serde(default, rename = "initialClass")]
     initial_class: String,
+    #[serde(default, rename = "focusHistoryID")]
+    focus_history_id: Option<i32>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -144,6 +146,10 @@ impl HyprlandBackend {
 }
 
 impl CompositorBackend for HyprlandBackend {
+    fn session_id(&self) -> Option<&str> {
+        self.cmd_socket.parent()?.file_name()?.to_str()
+    }
+
     fn name(&self) -> &'static str {
         "hyprland"
     }
@@ -218,6 +224,7 @@ impl CompositorBackend for HyprlandBackend {
                     floating: c.floating,
                     fullscreen: c.fullscreen != 0,
                     pinned: c.pinned,
+                    focus_history_id: c.focus_history_id.and_then(|id| id.try_into().ok()),
                 }
             })
             .collect())

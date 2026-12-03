@@ -16,15 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 use wayvr_ipc::{
-    frame::{DesktopSettings, HostMessage, MonitorStatus},
+    frame::{DesktopSettings, HostMessage, MonitorStatus, VIRTUAL_OUTPUT_PREFIX},
     metrics,
 };
 use wlx_capture::pipewire::{
     ScreenCastError, ScreenCastManager, ScreenCastParams, ScreenCastResult,
 };
-
-/// Virtual headless outputs managed by Frame Shell use this connector prefix.
-pub const VIRTUAL_OUTPUT_PREFIX: &str = "FRAME-V";
 
 pub fn is_virtual_output_name(name: &str) -> bool {
     name.starts_with(VIRTUAL_OUTPUT_PREFIX)

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU32,
     sync::Arc,
 };
 
@@ -46,6 +47,7 @@ mod tests {
                 size: [1600, 900],
                 fit_to_window: None,
             },
+            reference_long_edge: NonZeroU32::new(1200),
         };
         let old_name: Arc<str> = "pc-virtual-0-2147483648 FRAME-V1".into();
         let transformed = Some(Affine3A::from_translation(Vec3::new(1.0, 0.5, -2.0)));
@@ -68,6 +70,10 @@ mod tests {
         let data = serde_json::to_string(&serialized).unwrap();
         assert!(!data.contains(old_name.as_ref()));
         let restored: SerializedWindowSet = serde_json::from_str(&data).unwrap();
+        assert_eq!(
+            restored.virtual_panels[0].reference_long_edge,
+            NonZeroU32::new(1200)
+        );
         let mut set = OverlayWindowSet {
             virtual_panels: restored.virtual_panels,
             ..Default::default()
@@ -91,6 +97,7 @@ mod tests {
 struct LivePanel {
     pc: String,
     panel: VirtualPanelRestore,
+    reference_long_edge: Option<NonZeroU32>,
 }
 
 impl VirtualPanels {
@@ -145,6 +152,7 @@ impl LivePanel {
                     panel: self.panel.clone(),
                     state: state.clone(),
                     visible: visible.is_some(),
+                    reference_long_edge: self.reference_long_edge,
                 };
                 if let Some(index) = existing {
                     set.virtual_panels[index] = saved;
@@ -167,8 +175,20 @@ impl<T> OverlayWindowManager<T> {
         name: &Arc<str>,
         pc: String,
         panel: VirtualPanelRestore,
-    ) -> (bool, bool) {
-        let live = LivePanel { pc, panel };
+        initial_long_edge: Option<NonZeroU32>,
+    ) -> (bool, bool, Option<NonZeroU32>) {
+        let mut live = LivePanel {
+            pc,
+            panel,
+            reference_long_edge: initial_long_edge,
+        };
+        let reference_long_edge = std::iter::once(&self.global_set)
+            .chain(&self.sets)
+            .flat_map(|set| &set.virtual_panels)
+            .filter(|saved| live.matches(saved))
+            .find_map(|saved| saved.reference_long_edge)
+            .or(initial_long_edge);
+        live.reference_long_edge = reference_long_edge;
         let global = live.attach(&mut self.global_set, name);
         let mut saved = global;
         if !global {
@@ -178,7 +198,7 @@ impl<T> OverlayWindowManager<T> {
         }
         self.virtual_panels.live.insert(name.clone(), live);
         mark_layout_save_pending();
-        (global, !saved)
+        (global, !saved, reference_long_edge)
     }
 
     pub(crate) fn refresh_virtual_panel(&mut self, name: &str, panel: &VirtualPanelRestore) {
@@ -233,7 +253,9 @@ impl<T> OverlayWindowManager<T> {
                         && pending.id == id
                     {
                         let pending = self.virtual_panels.pending.remove(&source).unwrap();
-                        if !restored {
+                        if let Some(panel) = restored {
+                            self.update_saved_virtual_panel(&pending.pc, &panel);
+                        } else {
                             self.forget_virtual_panel(&pending.pc, &id);
                         }
                     }
@@ -248,6 +270,19 @@ impl<T> OverlayWindowManager<T> {
                 VirtualPanelEvent::Forgotten(pc, id) => {
                     self.forget_virtual_panel(&pc, &id);
                 }
+            }
+        }
+    }
+
+    fn update_saved_virtual_panel(&mut self, pc: &str, panel: &VirtualPanelRestore) {
+        let sets = self
+            .sets
+            .iter_mut()
+            .chain(std::iter::once(&mut self.global_set));
+        for saved in sets.flat_map(|set| &mut set.virtual_panels) {
+            if saved.pc == pc && saved.panel.id == panel.id && saved.panel != *panel {
+                saved.panel = panel.clone();
+                mark_layout_save_pending();
             }
         }
     }

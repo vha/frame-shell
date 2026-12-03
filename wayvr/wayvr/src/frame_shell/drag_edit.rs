@@ -160,7 +160,8 @@ pub fn begin<T: Default>(
         .ok_or("Show the movable panel before dragging it.")?;
     let original = state.transform;
     config.pause_movement = true;
-    let resize_action = if is_virtual_surface(surface) {
+    let virtual_panel = is_virtual_surface(surface);
+    let resize_action = if virtual_panel {
         "Resize resolution"
     } else {
         "Resize panel"
@@ -170,14 +171,18 @@ pub fn begin<T: Default>(
         Some(Translation::from_raw_text("Panel controls")),
         Translation::from_raw_text(""),
     )
-    .with_rows([
-        ("Left-drag", "Move panel"),
-        ("Right-drag", resize_action),
-        ("Scroll", "Adjust depth"),
-        ("Shift + Scroll", "Zoom size"),
-        ("Ctrl", "Finer control"),
-        ("Esc", "Cancel"),
-    ])
+    .with_rows(
+        [
+            ("Left-drag", "Move panel"),
+            ("Right-drag", resize_action),
+            ("Scroll", "Adjust depth"),
+            ("Shift + Scroll", "Zoom size"),
+            ("Ctrl", "Finer control"),
+        ]
+        .into_iter()
+        .chain(virtual_panel.then_some(("Delete", "Close virtual panel")))
+        .chain([("Esc", "Cancel")]),
+    )
     .with_footer("Release mouse or Shift, or pause depth scrolling")
     .with_timeout(6.0)
     .submit(app);
@@ -411,6 +416,32 @@ pub fn finish<T: Default>(
     } else {
         end(app, overlays, commit);
     }
+    Ok(())
+}
+
+pub fn close<T>(
+    app: &mut AppState,
+    overlays: &mut OverlayWindowManager<T>,
+    owner: u64,
+) -> Result<(), String> {
+    let drag = app
+        .panel_drag
+        .as_ref()
+        .filter(|drag| drag.owner == owner)
+        .ok_or("This connection does not own a panel drag.")?;
+    if !is_virtual_surface(drag.surface) {
+        return Err("Only virtual outputs can be closed.".into());
+    }
+
+    if !frame_host::send(
+        drag.source,
+        &ShellMessage::CloseVirtualPanel {
+            surface: drag.surface,
+        },
+    ) {
+        return Err("The PC disconnected before closing the panel.".into());
+    }
+    end(app, overlays, false);
     Ok(())
 }
 

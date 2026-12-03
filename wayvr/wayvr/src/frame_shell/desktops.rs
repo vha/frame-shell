@@ -1,6 +1,7 @@
 //! PC monitors: their overlays, frames and the input sent back
 
 use super::*;
+use std::num::NonZeroU32;
 
 pub(crate) extern "C" fn desktop_surface(info: *const DesktopSurface) {
     let Some(info) = (unsafe { info.as_ref() }) else {
@@ -33,6 +34,7 @@ pub(crate) extern "C" fn desktop_surface(info: *const DesktopSurface) {
             connector,
             registered: true,
             virtual_panel: true,
+            initial_long_edge: NonZeroU32::new(info.width.max(info.height)),
             frame: None,
             spawned: 0,
         });
@@ -50,6 +52,7 @@ pub(crate) extern "C" fn desktop_surface(info: *const DesktopSurface) {
         connector,
         registered: false,
         virtual_panel: false,
+        initial_long_edge: None,
         frame: None,
         spawned: 0,
     });
@@ -615,7 +618,7 @@ pub fn poll_surfaces<T>(
             app.tasks.enqueue(TaskType::Overlay(OverlayTask::Spawn(
                 OverlaySelector::Name(name.clone()),
                 SpawnPos::Spread,
-                Box::new(move |app| Some(desktop_overlay(name, 0, app))),
+                Box::new(move |app| Some(desktop_overlay(name, 0, None, app))),
             )));
         }
     }
@@ -646,7 +649,7 @@ pub fn poll_surfaces<T>(
         let source = (key >> 32) as u32;
         // The stream and control messages can arrive in either order. Wait for
         // the descriptor before choosing which set and pose to spawn into.
-        let (global, show_on_spawn) = if surface.virtual_panel {
+        let (global, show_on_spawn, reference_long_edge) = if surface.virtual_panel {
             let Some((pc, state)) = virtual_hosts.get(&source) else {
                 continue;
             };
@@ -657,12 +660,17 @@ pub fn poll_surfaces<T>(
                 let Some(pc) = pc else {
                     continue;
                 };
-                overlays.prepare_virtual_panel(&name, pc.clone(), saved.clone())
+                overlays.prepare_virtual_panel(
+                    &name,
+                    pc.clone(),
+                    saved.clone(),
+                    surface.initial_long_edge,
+                )
             } else {
-                (false, true)
+                (false, true, surface.initial_long_edge)
             }
         } else {
-            (false, true)
+            (false, true, None)
         };
         surface.spawned = run;
         let spawn = crate::frame_host::take_detach_placement(source, key as u32)
@@ -671,7 +679,7 @@ pub fn poll_surfaces<T>(
             OverlaySelector::Name(name.clone()),
             spawn,
             Box::new(move |app| {
-                let mut overlay = desktop_overlay(name, key, app);
+                let mut overlay = desktop_overlay(name, key, reference_long_edge, app);
                 overlay.global = global;
                 overlay.show_on_spawn = show_on_spawn;
                 Some(overlay)
@@ -781,7 +789,14 @@ impl HidProvider for PcInput {
     }
 }
 
-pub(crate) fn desktop_overlay(name: Arc<str>, key: u64, app: &AppState) -> OverlayWindowConfig {
+fn desktop_overlay(
+    name: Arc<str>,
+    key: u64,
+    reference_long_edge: Option<NonZeroU32>,
+    app: &AppState,
+) -> OverlayWindowConfig {
+    let mut backend = DesktopOverlay::new(name.clone(), key);
+    backend.initial_long_edge = reference_long_edge;
     OverlayWindowConfig {
         name: name.clone(),
         category: OverlayCategory::Screen,
@@ -798,7 +813,7 @@ pub(crate) fn desktop_overlay(name: Arc<str>, key: u64, app: &AppState) -> Overl
             ),
             ..Default::default()
         },
-        ..OverlayWindowConfig::from_backend(Box::new(DesktopOverlay::new(name, key)))
+        ..OverlayWindowConfig::from_backend(Box::new(backend))
     }
 }
 
@@ -811,8 +826,8 @@ pub(crate) struct DesktopOverlay {
     /// Redraw without a new frame: edit mode left its panel in the swapchain image
     redraw: bool,
     meta: Option<FrameMeta>,
-    /// Use the first stream's pixel density for later virtual output modes.
-    initial_long_edge: Option<std::num::NonZeroU32>,
+    /// Keep the first stream's pixel density through mode changes and reconnects.
+    initial_long_edge: Option<NonZeroU32>,
     /// Luma and chroma views of the frame being shown
     planes: Option<(Arc<ImageView>, Arc<ImageView>)>,
     /// Decoder buffer of the frame being shown, released once a newer one is: WayVR waits for the previous
@@ -1045,7 +1060,7 @@ impl OverlayBackend for DesktopOverlay {
                 self.renderer = Some(Nv12ScreenPipeline::new(&meta, app)?);
             }
             if wayvr_ipc::frame::is_virtual_surface(self.key as u32) && self.initial_long_edge.is_none() {
-                self.initial_long_edge = std::num::NonZeroU32::new(frame.width.max(frame.height));
+                self.initial_long_edge = NonZeroU32::new(frame.width.max(frame.height));
             }
             self.meta = Some(meta);
             Ok(ShouldRender::Should)

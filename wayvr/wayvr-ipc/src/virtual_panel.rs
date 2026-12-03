@@ -61,6 +61,7 @@ pub enum Request {
 	DragResize {
 		delta: [f32; 2],
 	},
+	CloseDraggedPanel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
