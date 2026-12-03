@@ -29,7 +29,7 @@ When a user grabs a virtual panel in VR and places it **above** their primary mo
 
 | Goal | Target / Acceptance Criterion |
 | --- | --- |
-| **Multiple independent panels** | Support multiple concurrent virtual panels per PC up to a configurable limit (default **3** virtual panels, tunable based on hardware encode/decode limits). |
+| **Multiple independent panels** | Support concurrent virtual panels per PC within available encoding and decoding resources. |
 | **Zero picker freezes** | Adding, configuring, or removing virtual panels happens directly inside Frame Shell (keyboard bar and dashboard); existing monitor streams continue at full frame rate without opening `hyprland-share-picker`. |
 | **Full 60 Hz off-monitor rendering** | Workspaces and windows on virtual outputs run as the foreground of an active output, sustaining 60 Hz pacing regardless of what workspace is shown on physical monitors. |
 | **Seamless physical mouse, keyboard & VR laser control** | Physical mouse crosses shared edges cleanly into/out of virtual panels; physical keyboard follows the compositor's focus policy into virtual windows; VR laser pointer & virtual keyboard interact via Frame Shell's normal `DesktopOverlay` / `PcInput` path. |
@@ -75,7 +75,7 @@ When a user grabs a virtual panel in VR and places it **above** their primary mo
    - **`Blank` / `Window` panels:** Return any windows on the panel's dedicated workspace back to a physical monitor (without stealing focus unnecessarily), then remove `FRAME-V*`.
    - **`Workspace` panels:** Move the workspace back to its original physical monitor (fallback: primary physical monitor), then remove `FRAME-V*`.
 3. **App exit on PC:** If the user quits the popped-out application directly on the PC, a `Window`-backed panel automatically closes (evacuating any other windows on it and removing `FRAME-V*`); `Workspace` and `Blank` panels remain open until explicitly closed.
-4. The headset drops the transient `DesktopOverlay` without persisting it to `frame-shell-screens`. The WayVR set keeps a restore descriptor on disconnect and removes it when the user explicitly closes the panel. Physical monitors remain in their original positions.
+4. The headset drops the transient `DesktopOverlay` without persisting it to `frame-shell-screens`. The WayVR set keeps a restore descriptor on disconnect and removes it after an explicit close or a failed restore. Physical monitors remain in their original positions.
 
 ### Flow E (Phase 5 Stretch): Gaze-Guided Cursor Warp
 1. Using Frame Shell's calibrated `app.input_state.eye_gaze` ([`wayvr/wayvr/src/backend/openxr/input.rs`](../wayvr/wayvr/src/backend/openxr/input.rs), [`wayvr/wayvr/src/eye_calibration.rs`](../wayvr/wayvr/src/eye_calibration.rs)), the user looks at a far virtual panel and taps a dedicated key/chord.
@@ -124,7 +124,7 @@ pub struct VirtualCapabilities {
     pub supported: bool,
     pub compositor: String,      // e.g. "hyprland"
     pub reason: Option<String>,  // shown in UI when Hyprland is detected but e.g. socket/protocol is missing
-    pub max_panels: u32,         // default 3
+    pub max_panels: u32,         // u32::MAX for no host policy limit
 }
 
 pub enum VirtualTargetKind {
@@ -176,7 +176,7 @@ Every active desktop stream allocates significant resources:
 - **Headset ([`wivrn/client/decoder/v4l2/v4l2_decoder.cpp`](../wivrn/client/decoder/v4l2/v4l2_decoder.cpp)):** One V4L2 `iris` hardware decoder instance per stream, allocating `output_buffer_count = 8` buffers (each `>= max(w*h, 4 MiB)`) and `capture_buffer_count = 12` linear NV12 DMA-bufs (`import_capture_buffer`).
 - **Concurrency hazards already observed in code:** [`wivrn/client/linux/desktop_receiver.cpp`](../wivrn/client/linux/desktop_receiver.cpp) (lines 216–225) explicitly documents that the Qualcomm `iris` V4L2 driver can stall or enter an error state when several decoder sessions initialize concurrently.
 - **Mitigations:**
-  1. Enforce a configurable cap (default `max_panels = 3` virtual outputs in addition to physical monitors). Hidden virtual panels keep their paused V4L2 decoder alive (avoiding `iris` re-init stalls on unhide) and therefore still count toward `max_panels`; attempting to add past the cap disables the UI action / returns a clear toast.
+  1. Keep paused V4L2 decoders alive for hidden panels to avoid `iris` re-init stalls on unhide. These decoders still hold buffers while paused.
   2. Stagger new `make_stream` / decoder initializations or serialize V4L2 stream creation behind a short mutex/delay in `desktop_receiver` if needed.
   3. Keep the visibility-based encode pause (`capture_enabled` probe in [`desktop/src/capture.rs`](../desktop/src/capture.rs) around line 389) working for virtual panels so hidden panels consume zero encode/Wi-Fi/decode bandwidth without modifying host outputs or 2D layout.
 
@@ -208,7 +208,7 @@ pub trait CompositorBackend: Send + Sync {
 
 | Panel Kind | Create & Workspace Setup | Duplicate Target | Close / Disconnect / App Exit |
 | --- | --- | --- | --- |
-| **`Blank`** | Create `FRAME-V{k}` and bind dedicated named workspace `name:frame-v{k}` via `moveworkspacetomonitor`. | N/A (each creates a new output up to `max_panels`). | Stays open if empty. On close/disconnect, move any windows placed onto `name:frame-v{k}` to the primary remaining physical monitor, then `output remove FRAME-V{k}`. |
+| **`Blank`** | Create `FRAME-V{k}` and bind dedicated named workspace `name:frame-v{k}` via `moveworkspacetomonitor`. | N/A (each creates a new output). | Stays open if empty. On close/disconnect, move any windows placed onto `name:frame-v{k}` to the primary remaining physical monitor, then `output remove FRAME-V{k}`. |
 | **`Window`** | Record the window's original workspace/monitor; create `FRAME-V{k}` + `name:frame-v{k}`; migrate the window via `movetoworkspacesilent`. | If that window is already owned by an active virtual panel, unhide/focus that panel instead of creating a second one. | Auto-closes if the tracked window exits (or is manually moved off `FRAME-V{k}`), evacuating any extra windows moved onto `name:frame-v{k}` first. On close/disconnect, return the window to its recorded workspace (or recorded monitor if the workspace vanished, fallback: primary physical monitor) before `output remove`. |
 | **`Workspace`** | Record the workspace's original physical monitor; create `FRAME-V{k}` and move existing workspace `<id>` onto it via `moveworkspacetomonitor` (no `name:frame-v{k}` created). | If that workspace is already on an active virtual panel, unhide/focus that panel instead of creating a second one. | Stays open if empty. On close/disconnect, `moveworkspacetomonitor <id> <return_monitor>` (fallback: primary physical monitor if the original monitor was unplugged) before `output remove`. |
 
@@ -417,7 +417,7 @@ Follow these phases sequentially. Every phase ends with concrete verification st
 **Tasks:**
 1. Implement Hyprland Unix socket client (`.socket.sock` for commands/JSON queries `j/monitors`, `j/workspaces`, `j/clients`; `.socket2.sock` for window/monitor events).
 2. Implement `VirtualManager` on the PC host:
-   - Tracks active virtual panels (`surface -> VirtualPanel { kind, output_name, workspace_id_or_name, tracked_window, return_target }`), capped at `max_panels` (default 3).
+   - Tracks active virtual panels (`surface -> VirtualPanel { kind, output_name, workspace_id_or_name, tracked_window, return_target }`).
    - Startup/shutdown cleanup: run orphan sweep evacuating any windows off leftover `FRAME-V*` outputs before `output remove` (must run before `capture::run` starts).
    - Create flow: implement the 3-type create/duplicate/rollback rules from §4.3 (`Blank`, `Window`, `Workspace`), start `ext-image-copy-capture-v1` stream, and broadcast `HostMessage::VirtualState`. Roll back `FRAME-V{k}` and emit `HostMessage::Error` if any step fails.
    - Close/disconnect flow: implement the 3-type restoration rules from §4.3 (fallback to primary remaining physical monitor if the original monitor was unplugged) → `output remove FRAME-V{k}` → stop capture stream → emit `output.removed(surface)` + `HostMessage::VirtualState`. Ignore duplicate closes.
@@ -429,7 +429,7 @@ Follow these phases sequentially. Every phase ends with concrete verification st
      - Build the lightweight in-shell picker UI (blank resolution presets `1080p`, `1440p`, `1280×1440` portrait + live `VirtualTargets` window/workspace entries).
    - **Dashboard PC tab ([`wivrn.xml`](../wayvr/dash-frontend/assets/gui/tab/wivrn.xml), [`tab/wivrn.rs`](../wayvr/dash-frontend/src/tab/wivrn.rs)):**
      - Hide or disable the section when `VirtualCapabilities.supported == false` (showing `VirtualCapabilities.reason` if Hyprland is detected with missing prerequisites, else noting virtual panels require Hyprland).
-     - Show the active panels list with title, resolution, and **Close** button, plus the full window/workspace/preset picker and `max_panels` status.
+     - Show the active panels list with title, resolution, and **Close** button, plus the full window/workspace/preset picker.
 4. Keep an eye on `v4l2_decoder` startup stability ([`wivrn/client/linux/desktop_receiver.cpp`](../wivrn/client/linux/desktop_receiver.cpp)): verify adding 2–3 panels rapidly does not trigger `iris` init stalls; add a small creation lock/stagger in `desktop_receiver` if needed.
 
 **Verification:**
@@ -496,7 +496,7 @@ Follow these phases sequentially. Every phase ends with concrete verification st
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | **`EV_ABS` uinput mis-mapping on L-shaped or negative-origin desktops** | VR laser clicks land at wrong coordinates on virtual panels or physical screens. | Validate explicitly in **Phase 0**. If Hyprland fails to map `EV_ABS` over negative/L-shaped bounds, switch desktop pointer injection to `zwlr_virtual_pointer_v1` (which takes per-`wl_output` absolute coordinates). |
-| **V4L2 `iris` decoder stalls or memory exhaustion** | Opening a 3rd/4th panel stalls an existing monitor or fails to decode. | Cap virtual panels (default 3), keep visibility-based encode/decode pause active, and serialize/stagger `make_stream` calls in [`desktop_receiver.cpp`](../wivrn/client/linux/desktop_receiver.cpp). |
+| **V4L2 `iris` decoder stalls or memory exhaustion** | Opening more panels can stall an existing monitor or fail to decode. | Keep visibility-based encode/decode pause active and recover stalled decoders in [`desktop_receiver.cpp`](../wivrn/client/linux/desktop_receiver.cpp). |
 | **Orphaned headless outputs on host crash** | User is left with invisible monitors eating their mouse after `wivrn-server` crashes. | Deterministic `FRAME-V*` naming + cleanup sweep in `frame_host_start` and `frame_host_stop` (`Drop`). |
 | **Mixed DPI / fractional scaling** | Panel edge lengths or mouse speeds feel mismatched between 4K scaled monitor and 1080p virtual panel. | Compute all solver math in **logical** coordinates (`WlxOutput::logical_size`), and default new virtual panels to scale `1.0` (or match the primary monitor's scale). |
 | **Flatpak missing Hyprland socket access** | Works in NixOS/`just run` dev server, fails in Flatpak release. | Add `--filesystem=xdg-run/hypr` in [`flatpak/io.github.konsti219.FrameShell.yml.in`](../flatpak/io.github.konsti219.FrameShell.yml.in) and surface a clear capability message if the socket isn't reachable. |

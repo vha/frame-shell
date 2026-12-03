@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Context;
+use wayvr_ipc::frame::UNLIMITED_VIRTUAL_PANELS;
 use wgui::{
     components::button::ComponentButton,
     event::{
@@ -966,8 +967,13 @@ pub(super) fn setup_custom_button<S: 'static>(
                                     let cells = sources
                                         .into_iter()
                                         .map(|(src, pc_name, max_panels, count)| {
+                                            let label = if max_panels == UNLIMITED_VIRTUAL_PANELS {
+                                                format!("{pc_name} ({count})")
+                                            } else {
+                                                format!("{pc_name} ({count}/{max_panels})")
+                                            };
                                             virtual_menu_cell(
-                                                format!("{pc_name} ({count}/{max_panels})"),
+                                                label,
                                                 None,
                                                 format!("::FrameShellVirtualMenu {src}"),
                                                 false,

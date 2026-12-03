@@ -26,7 +26,11 @@ pub enum IpcEvent {
 }
 
 pub enum VirtualPanelEvent {
-    RestoreFinished(u32, String),
+    RestoreFinished {
+        source: u32,
+        id: String,
+        restored: bool,
+    },
     Forgotten(String, String),
     Disconnected(u32),
 }
@@ -247,7 +251,17 @@ pub fn receive(source: u32, data: &[u8]) {
             }
         }
         HostMessage::VirtualPanelRestoreFinished(id) => {
-            state.virtual_panel_events.push(VirtualPanelEvent::RestoreFinished(source, id));
+            // The host publishes the new panel in VirtualState before acknowledging a restore.
+            let restored = pc.virtual_state.as_ref().is_some_and(|state| {
+                state.panels.iter().any(|panel| {
+                    panel.restore.as_ref().is_some_and(|saved| saved.id == id)
+                })
+            });
+            state.virtual_panel_events.push(VirtualPanelEvent::RestoreFinished {
+                source,
+                id,
+                restored,
+            });
         }
         HostMessage::VirtualPanelForgotten(id) => {
             if let Some(pc) = crate::frame_hosts::identity_id(source) {

@@ -12,6 +12,8 @@ pub const MAX_MESSAGE: usize = 256 * 1024;
 pub const VIRTUAL_SURFACE_BASE: u32 = 1 << 31;
 /// Highest valid virtual surface ID so `video_shard::desktop_streams (0x100) + surface` cannot overflow `u32`.
 pub const VIRTUAL_SURFACE_MAX: u32 = 0xFFFF_FEFF;
+/// Advertise no policy limit while older clients still expect a numeric maximum.
+pub const UNLIMITED_VIRTUAL_PANELS: u32 = u32::MAX;
 
 pub const fn is_virtual_surface(surface: u32) -> bool {
 	surface >= VIRTUAL_SURFACE_BASE
@@ -162,6 +164,7 @@ pub struct VirtualCapabilities {
 	pub supported: bool,
 	pub compositor: String,
 	pub reason: Option<String>,
+	/// Zero when unsupported, or `UNLIMITED_VIRTUAL_PANELS` when uncapped.
 	pub max_panels: u32,
 }
 

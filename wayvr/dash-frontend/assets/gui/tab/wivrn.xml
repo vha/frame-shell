@@ -110,7 +110,7 @@
   <template name="VirtualPanelsSection">
     <GroupBox>
       <div gap="8" align_items="center" justify_content="space_between" width="100%">
-        <label text="Virtual panels (${count}/${max_panels})" weight="bold" size="20" />
+        <label text="Virtual panels" weight="bold" size="20" />
         <Button id="btn_virtual_refresh" padding="6" display="${show_controls}">
           <label text="Refresh" size="15" />
         </Button>

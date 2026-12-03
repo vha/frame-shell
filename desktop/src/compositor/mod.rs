@@ -9,9 +9,7 @@ use std::sync::{
     atomic::AtomicBool,
     mpsc::Sender,
 };
-use wayvr_ipc::frame::VirtualCapabilities;
-
-pub const DEFAULT_MAX_VIRTUAL_PANELS: u32 = 3;
+use wayvr_ipc::frame::{UNLIMITED_VIRTUAL_PANELS, VirtualCapabilities};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorGeometry {
@@ -221,7 +219,7 @@ pub fn detect() -> (Option<Arc<dyn CompositorBackend>>, VirtualCapabilities) {
             supported: true,
             compositor: "hyprland".into(),
             reason: None,
-            max_panels: DEFAULT_MAX_VIRTUAL_PANELS,
+            max_panels: UNLIMITED_VIRTUAL_PANELS,
         },
     )
 }

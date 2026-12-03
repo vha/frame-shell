@@ -379,9 +379,7 @@ impl Worker {
         if !self.panels.values().any(|panel| panel.restore_id == saved.id) {
             match self.resolve_restore_target(&saved) {
                 Ok(target) => self.create_panel(target, saved.size, None, Some(&saved)),
-                Err(error) => self.output.send(&HostMessage::Error(format!(
-                    "Could not restore a saved virtual panel: {error:#}"
-                ))),
+                Err(error) => eprintln!("Could not restore saved virtual panel {}: {error:#}", saved.id),
             }
         }
         self.output
@@ -436,22 +434,30 @@ impl Worker {
         detach: Option<detach::Creation>,
         restore: Option<&VirtualPanelRestore>,
     ) {
+        let output = self.output.clone();
+        let report_error = |message: String| {
+            if let Some(saved) = restore {
+                eprintln!("Could not restore saved virtual panel {}: {message}", saved.id);
+            } else {
+                output.send(&HostMessage::Error(message));
+            }
+        };
         let Some(backend) = self.backend.clone() else {
-            self.output.send(&HostMessage::Error(
+            report_error(
                 self.capabilities
                     .reason
                     .clone()
                     .unwrap_or_else(|| "Virtual panels require Hyprland.".into()),
-            ));
+            );
             return;
         };
         if !self.capabilities.supported {
-            self.output.send(&HostMessage::Error(
+            report_error(
                 self.capabilities
                     .reason
                     .clone()
                     .unwrap_or_else(|| "Virtual panels are unavailable on this host.".into()),
-            ));
+            );
             return;
         }
         let existing = match &source {
@@ -463,28 +469,13 @@ impl Worker {
             if restore.is_none() {
                 self.focus_panel(panel.surface);
             } else {
-                self.output.send(&HostMessage::Error(format!(
-                    "Could not restore a saved virtual panel: {} is already shared",
-                    panel.title
-                )));
+                report_error(format!("{} is already shared", panel.title));
             }
             return;
         }
 
-        if self.panels.len() >= self.capabilities.max_panels as usize {
-            self.output.send(&HostMessage::Error(format!(
-                "Virtual panel limit reached ({}/{})",
-                self.panels.len(),
-                self.capabilities.max_panels
-            )));
-            self.broadcast_state();
-            return;
-        }
-
         let Some(surface) = virtual_surface_id(self.next_slot) else {
-            self.output.send(&HostMessage::Error(
-                "Virtual surface ID limit reached".into(),
-            ));
+            report_error("Virtual surface ID limit reached".into());
             return;
         };
         self.next_slot += 1;
@@ -832,9 +823,7 @@ impl Worker {
             }
             Err(err) => {
                 eprintln!("Failed to create virtual panel: {err:#}");
-                self.output.send(&HostMessage::Error(format!(
-                    "Virtual panel failed: {err:#}"
-                )));
+                report_error(format!("Virtual panel failed: {err:#}"));
                 self.broadcast_state();
                 self.broadcast_targets();
             }
@@ -1626,6 +1615,35 @@ mod tests {
         }
         assert!(closed, "expected virtual panel close and removal");
 
+        let missing_id = "missing-saved-window";
+        let first_message = lock(events_ref).messages.len();
+        manager_ref.send(Command::Restore(VirtualPanelRestore {
+            id: missing_id.into(),
+            target: VirtualRestoreTarget::Window {
+                app_id: "frame-test-missing-window".into(),
+                title: "Closed tab".into(),
+            },
+            size: [1280, 720],
+            fit_to_window: Some(false),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let events = lock(events_ref);
+            let messages = &events.messages[first_message..];
+            assert!(!messages.iter().any(|message| matches!(message, HostMessage::Error(_))));
+            if messages.iter().any(|message| {
+                matches!(message, HostMessage::VirtualPanelRestoreFinished(id) if id == missing_id)
+            }) {
+                assert!(!messages.iter().any(|message| {
+                    matches!(message, HostMessage::VirtualState(state) if !state.panels.is_empty())
+                }));
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing window restore was not acknowledged");
+            drop(events);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
         manager_ref.send(Command::Restore(saved.clone()));
         manager_ref.send(Command::Restore(saved.clone()));
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -2202,6 +2220,12 @@ mod tests {
                 size: [1280, 720],
             });
         }
+        manager_ref.send(Command::Restore(VirtualPanelRestore {
+            id: "fourth-panel".into(),
+            target: VirtualRestoreTarget::Blank,
+            size: [1280, 720],
+            fit_to_window: None,
+        }));
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut workspace_panel = None;
         while Instant::now() < deadline {
@@ -2211,7 +2235,7 @@ mod tests {
                 _ => None,
             });
             if let Some(panels) = panels
-                && panels.len() == 3
+                && panels.len() == 4
                 && panels.iter().all(|panel| events.videos.contains(&panel.surface))
             {
                 workspace_panel = Some(panels[0].surface);
@@ -2220,7 +2244,7 @@ mod tests {
             drop(events);
             std::thread::sleep(Duration::from_millis(30));
         }
-        let workspace_panel = workspace_panel.expect("three rapidly requested panels streamed");
+        let workspace_panel = workspace_panel.expect("the fourth panel restored and all four streamed");
         manager_ref.send(Command::Create { source, size: [1280, 720] });
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut revealed = false;
@@ -2233,7 +2257,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(revealed, "an existing workspace panel should reopen at the panel limit");
+        assert!(revealed, "an existing workspace panel should reopen");
 
         let (other_panels, other_announcements) = {
             let events = events_ref.lock().unwrap();
@@ -2278,7 +2302,7 @@ mod tests {
                 .iter()
                 .any(|p| p.surface == workspace_panel && [p.width, p.height] == [1600, 900])
             {
-                assert_eq!(panels.len(), 3);
+                assert_eq!(panels.len(), 4);
                 for p in panels.iter().filter(|p| p.surface != workspace_panel) {
                     assert_eq!(other_panels[&p.surface], [p.width, p.height]);
                 }
@@ -2300,7 +2324,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "expected to resize one of three streaming panels, actual {panels:?}, errors: {:?}",
+                "expected to resize one of four streaming panels, actual {panels:?}, errors: {:?}",
                 events.messages.iter().filter_map(|msg| match msg {
                     HostMessage::Error(err) => Some(err),
                     _ => None,

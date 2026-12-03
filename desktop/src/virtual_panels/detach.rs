@@ -73,11 +73,6 @@ impl Worker {
                     self.cancel_detach(previous);
                 }
                 let return_panel = self.window_panel(&address).map(|panel| panel.surface);
-                if return_panel.is_none()
-                    && self.panels.len() >= self.capabilities.max_panels as usize
-                {
-                    return;
-                }
                 let address = normalize_window_address(&address);
                 let Some(window) = backend.list_windows().ok().and_then(|windows| {
                     windows
@@ -245,9 +240,7 @@ impl Worker {
     }
 
     fn detach_candidate(&self, gesture: &Gesture, cursor: [i32; 2]) -> Option<Creation> {
-        if Instant::now() >= gesture.deadline
-            || self.panels.len() >= self.capabilities.max_panels as usize
-        {
+        if Instant::now() >= gesture.deadline {
             return None;
         }
         let backend = self.backend.as_ref()?;

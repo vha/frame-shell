@@ -17,10 +17,15 @@ use crate::{
 pub(super) struct VirtualPanels {
     live: HashMap<Arc<str>, LivePanel>,
     attempted: HashSet<(u32, String)>,
-    pending: HashMap<u32, String>,
+    pending: HashMap<u32, PendingRestore>,
     manual: HashSet<u32>,
     restore_set: Option<usize>,
     auto: bool,
+}
+
+struct PendingRestore {
+    pc: String,
+    id: String,
 }
 
 #[cfg(test)]
@@ -219,9 +224,18 @@ impl<T> OverlayWindowManager<T> {
     pub(crate) fn process_virtual_panel_events(&mut self) {
         for event in frame_host::take_virtual_panel_events() {
             match event {
-                VirtualPanelEvent::RestoreFinished(source, id) => {
-                    if self.virtual_panels.pending.get(&source) == Some(&id) {
-                        self.virtual_panels.pending.remove(&source);
+                VirtualPanelEvent::RestoreFinished {
+                    source,
+                    id,
+                    restored,
+                } => {
+                    if let Some(pending) = self.virtual_panels.pending.get(&source)
+                        && pending.id == id
+                    {
+                        let pending = self.virtual_panels.pending.remove(&source).unwrap();
+                        if !restored {
+                            self.forget_virtual_panel(&pending.pc, &id);
+                        }
                     }
                 }
                 VirtualPanelEvent::Disconnected(source) => {
@@ -232,29 +246,33 @@ impl<T> OverlayWindowManager<T> {
                         .retain(|(pc, _)| *pc != source);
                 }
                 VirtualPanelEvent::Forgotten(pc, id) => {
-                    self.virtual_panels
-                        .live
-                        .retain(|_, live| live.pc != pc || live.panel.id != id);
-                    for set in self
-                        .sets
-                        .iter_mut()
-                        .chain(std::iter::once(&mut self.global_set))
-                    {
-                        set.virtual_panels
-                            .retain(|saved| saved.pc != pc || saved.panel.id != id);
-                    }
-                    mark_layout_save_pending();
+                    self.forget_virtual_panel(&pc, &id);
                 }
             }
         }
+    }
+
+    fn forget_virtual_panel(&mut self, pc: &str, id: &str) {
+        self.virtual_panels
+            .live
+            .retain(|_, live| live.pc != pc || live.panel.id != id);
+        for set in self
+            .sets
+            .iter_mut()
+            .chain(std::iter::once(&mut self.global_set))
+        {
+            set.virtual_panels
+                .retain(|saved| saved.pc != pc || saved.panel.id != id);
+        }
+        mark_layout_save_pending();
     }
 
     pub(super) fn request_virtual_restore(&mut self, app: &AppState, source: u32) {
         let restore = &mut self.virtual_panels;
         restore.update_context(self.restore_set, app.session.config.restore_virtual_panels);
         restore.attempted.retain(|(pc, _)| *pc != source);
-        if let Some(id) = restore.pending.get(&source) {
-            restore.attempted.insert((source, id.clone()));
+        if let Some(pending) = restore.pending.get(&source) {
+            restore.attempted.insert((source, pending.id.clone()));
         }
         restore.manual.insert(source);
     }
@@ -309,7 +327,13 @@ impl<T> OverlayWindowManager<T> {
             source,
             &ShellMessage::RestoreVirtualPanel(saved.panel.clone()),
         ) {
-            restore.pending.insert(source, key.1.clone());
+            restore.pending.insert(
+                source,
+                PendingRestore {
+                    pc: pc.to_owned(),
+                    id: key.1.clone(),
+                },
+            );
             restore.attempted.insert(key);
         }
     }

@@ -511,8 +511,6 @@ impl<T> TabWivrn<T> {
 			.map_or(&[][..], Vec::as_slice);
 
 		let mut params = TemplateParams::new();
-		params.insert_str("count", panels.len().to_string());
-		params.insert_str("max_panels", max_panels.to_string());
 		if supported {
 			params.insert("show_status", "none");
 			params.insert("show_controls", "flex");
