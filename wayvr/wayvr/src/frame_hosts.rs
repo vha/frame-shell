@@ -242,10 +242,15 @@ pub fn disconnected(source: u32) {
 }
 
 /// The connected server's own identity, which a manual address doesn't have until it connects
-pub fn identity(source: u32, identity: HostIdentity) {
+pub fn identity(source: u32, identity: HostIdentity) -> bool {
     let mut registry = registry();
+    let changed = registry
+        .identities
+        .get(&source)
+        .is_none_or(|previous| previous.id != identity.id);
     registry.identities.insert(source, identity);
     registry.rebuild();
+    changed
 }
 
 /// Registers a connected PC's monitor and gives its screen key

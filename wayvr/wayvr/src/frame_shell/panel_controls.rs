@@ -98,6 +98,7 @@ pub(crate) fn handle_request<T: Default>(
         return Err(state
             .capabilities
             .reason
+            .clone()
             .unwrap_or_else(|| "Virtual panels are unavailable on this PC.".into()));
     }
 
@@ -226,13 +227,16 @@ fn list_hosts<T: Default>(overlays: &OverlayWindowManager<T>) -> Vec<HostPanels>
             let state = frame_host::virtual_state(source)?;
             let panels = state
                 .panels
-                .into_iter()
+                .iter()
                 .map(|info| {
                     let name = virtual_overlay_name(source, info.surface, &info.output_name);
                     let visible = overlays.iter().any(|(_, overlay)| {
                         overlay.config.name == name && overlay.config.is_active()
                     });
-                    Panel { info, visible }
+                    Panel {
+                        info: info.clone(),
+                        visible,
+                    }
                 })
                 .collect();
             Some(HostPanels {

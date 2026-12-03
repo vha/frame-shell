@@ -259,6 +259,7 @@ fn build_virtual_panel_cells(source: u32) -> Result<Vec<wgui::windowing::context
         return Err(vstate
             .capabilities
             .reason
+            .clone()
             .unwrap_or_else(|| "Virtual panels are unavailable on this PC.".into()));
     }
     crate::frame_shell::virtual_refresh(source);

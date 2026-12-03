@@ -17,11 +17,13 @@ use crate::{
 #[derive(Default)]
 pub(super) struct VirtualPanels {
     live: HashMap<Arc<str>, LivePanel>,
-    attempted: HashSet<(u32, String)>,
+    attempted: HashMap<u32, HashSet<String>>,
     pending: HashMap<u32, PendingRestore>,
     manual: HashSet<u32>,
     restore_set: Option<usize>,
+    current_set: Option<usize>,
     auto: bool,
+    reconcile_pending: bool,
 }
 
 struct PendingRestore {
@@ -92,6 +94,38 @@ mod tests {
         let old: SerializedWindowSet = serde_json::from_str(r#"{"name":"Work"}"#).unwrap();
         assert!(old.virtual_panels.is_empty());
     }
+
+    #[test]
+    fn restore_waits_for_a_context_change_or_matching_completion() {
+        let mut restore = VirtualPanels::default();
+        restore.update_context(0, Some(0), true);
+        assert!(std::mem::take(&mut restore.reconcile_pending));
+        restore.update_context(0, Some(0), true);
+        assert!(!restore.reconcile_pending);
+
+        restore.attempted.entry(1).or_default().insert("panel".into());
+        restore.update_context(0, None, true);
+        assert!(std::mem::take(&mut restore.reconcile_pending));
+        restore.update_context(0, Some(0), true);
+        assert!(std::mem::take(&mut restore.reconcile_pending));
+        assert!(restore.attempted[&1].contains("panel"));
+        restore.update_context(1, Some(1), true);
+        assert!(std::mem::take(&mut restore.reconcile_pending));
+        assert!(restore.attempted.is_empty());
+
+        restore.pending.insert(
+            1,
+            PendingRestore {
+                pc: "pc".into(),
+                id: "panel".into(),
+            },
+        );
+        assert!(restore.finish(1, "other-panel").is_none());
+        assert!(!restore.reconcile_pending);
+        assert!(restore.finish(1, "panel").is_some());
+        assert!(std::mem::take(&mut restore.reconcile_pending));
+        assert!(restore.pending.is_empty());
+    }
 }
 
 struct LivePanel {
@@ -101,7 +135,9 @@ struct LivePanel {
 }
 
 impl VirtualPanels {
-    fn update_context(&mut self, set: usize, auto: bool) {
+    fn update_context(&mut self, set: usize, current_set: Option<usize>, auto: bool) {
+        self.reconcile_pending |=
+            self.restore_set != Some(set) || self.current_set != current_set || self.auto != auto;
         if self.restore_set != Some(set) {
             self.restore_set = Some(set);
             self.attempted.clear();
@@ -110,7 +146,16 @@ impl VirtualPanels {
         if auto && !self.auto {
             self.attempted.clear();
         }
+        self.current_set = current_set;
         self.auto = auto;
+    }
+
+    fn finish(&mut self, source: u32, id: &str) -> Option<PendingRestore> {
+        if self.pending.get(&source)?.id != id {
+            return None;
+        }
+        self.reconcile_pending = true;
+        self.pending.remove(&source)
     }
 }
 
@@ -211,6 +256,7 @@ impl<T> OverlayWindowManager<T> {
     }
 
     pub(super) fn capture_virtual_panels(&mut self) {
+        self.virtual_panels.reconcile_pending = true;
         for (id, overlay) in &self.overlays {
             let config = &overlay.config;
             let Some(live) = self.virtual_panels.live.get(&config.name) else {
@@ -249,10 +295,7 @@ impl<T> OverlayWindowManager<T> {
                     id,
                     restored,
                 } => {
-                    if let Some(pending) = self.virtual_panels.pending.get(&source)
-                        && pending.id == id
-                    {
-                        let pending = self.virtual_panels.pending.remove(&source).unwrap();
+                    if let Some(pending) = self.virtual_panels.finish(source, &id) {
                         if let Some(panel) = restored {
                             self.update_saved_virtual_panel(&pending.pc, &panel);
                         } else {
@@ -263,9 +306,8 @@ impl<T> OverlayWindowManager<T> {
                 VirtualPanelEvent::Disconnected(source) => {
                     self.virtual_panels.pending.remove(&source);
                     self.virtual_panels.manual.remove(&source);
-                    self.virtual_panels
-                        .attempted
-                        .retain(|(pc, _)| *pc != source);
+                    self.virtual_panels.attempted.remove(&source);
+                    self.virtual_panels.reconcile_pending = true;
                 }
                 VirtualPanelEvent::Forgotten(pc, id) => {
                     self.forget_virtual_panel(&pc, &id);
@@ -288,6 +330,7 @@ impl<T> OverlayWindowManager<T> {
     }
 
     fn forget_virtual_panel(&mut self, pc: &str, id: &str) {
+        self.virtual_panels.reconcile_pending = true;
         self.virtual_panels
             .live
             .retain(|_, live| live.pc != pc || live.panel.id != id);
@@ -304,35 +347,51 @@ impl<T> OverlayWindowManager<T> {
 
     pub(super) fn request_virtual_restore(&mut self, app: &AppState, source: u32) {
         let restore = &mut self.virtual_panels;
-        restore.update_context(self.restore_set, app.session.config.restore_virtual_panels);
-        restore.attempted.retain(|(pc, _)| *pc != source);
+        restore.update_context(
+            self.restore_set,
+            self.current_set,
+            app.session.config.restore_virtual_panels,
+        );
+        let attempted = restore.attempted.entry(source).or_default();
+        attempted.clear();
         if let Some(pending) = restore.pending.get(&source) {
-            restore.attempted.insert((source, pending.id.clone()));
+            attempted.insert(pending.id.clone());
         }
         restore.manual.insert(source);
+        restore.reconcile_pending = true;
+    }
+
+    pub(crate) fn take_virtual_restore_pending(&mut self, app: &AppState) -> bool {
+        self.virtual_panels.update_context(
+            self.restore_set,
+            self.current_set,
+            app.session.config.restore_virtual_panels,
+        );
+        std::mem::take(&mut self.virtual_panels.reconcile_pending)
     }
 
     pub(crate) fn restore_virtual_panels(
         &mut self,
-        app: &AppState,
         source: u32,
         pc: &str,
         state: &VirtualState,
     ) {
         let restore = &mut self.virtual_panels;
-        restore.update_context(self.restore_set, app.session.config.restore_virtual_panels);
         let Some(set) = self
             .current_set
             .filter(|_| restore.auto || restore.manual.contains(&source))
         else {
             return;
         };
+        let attempted = restore.attempted.entry(source).or_default();
         for panel in state
             .panels
             .iter()
             .filter_map(|panel| panel.restore.as_ref())
         {
-            restore.attempted.insert((source, panel.id.clone()));
+            if !attempted.contains(&panel.id) {
+                attempted.insert(panel.id.clone());
+            }
         }
         if restore.pending.contains_key(&source) {
             return;
@@ -343,10 +402,9 @@ impl<T> OverlayWindowManager<T> {
             .iter()
             .chain(&self.sets[set].virtual_panels)
             .filter(|saved| saved.pc == pc)
-            .map(|saved| ((source, saved.panel.id.clone()), saved))
-            .filter(|(key, _)| !restore.attempted.contains(key))
-            .min_by_key(|(_, saved)| !saved.visible);
-        let Some((key, saved)) = next else {
+            .filter(|saved| !attempted.contains(&saved.panel.id))
+            .min_by_key(|saved| !saved.visible);
+        let Some(saved) = next else {
             restore.manual.remove(&source);
             return;
         };
@@ -366,10 +424,12 @@ impl<T> OverlayWindowManager<T> {
                 source,
                 PendingRestore {
                     pc: pc.to_owned(),
-                    id: key.1.clone(),
+                    id: saved.panel.id.clone(),
                 },
             );
-            restore.attempted.insert(key);
+            attempted.insert(saved.panel.id.clone());
+        } else {
+            restore.reconcile_pending = true;
         }
     }
 }

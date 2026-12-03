@@ -36,7 +36,8 @@ pub(crate) fn pc_stream(source: u32) -> serde_json::Value {
     })).collect();
     stream["virtual_auto_sync"] = virtual_auto_sync().into();
     if let Some(vs) = crate::frame_host::virtual_state(source) {
-        stream["virtual_state"] = serde_json::to_value(vs).unwrap_or(serde_json::Value::Null);
+        stream["virtual_state"] =
+            serde_json::to_value(vs.as_ref()).unwrap_or(serde_json::Value::Null);
     }
     if let Some(vt) = crate::frame_host::virtual_targets(source) {
         stream["virtual_targets"] = serde_json::to_value(vt).unwrap_or(serde_json::Value::Null);

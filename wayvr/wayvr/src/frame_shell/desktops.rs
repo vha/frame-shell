@@ -255,10 +255,11 @@ pub fn poll_window_moves<T: Default>(
     overlays: &mut crate::windowing::manager::OverlayWindowManager<T>,
 ) {
     for movement in crate::frame_host::take_window_moves() {
-        let Some(panel) = crate::frame_host::virtual_state(movement.source).and_then(|state| {
-            state.panels.into_iter().find(|panel| {
-                panel.surface == movement.surface && panel.fit_to_window == Some(true)
-            })
+        let Some(state) = crate::frame_host::virtual_state(movement.source) else {
+            continue;
+        };
+        let Some(panel) = state.panels.iter().find(|panel| {
+            panel.surface == movement.surface && panel.fit_to_window == Some(true)
         }) else {
             continue;
         };
@@ -576,9 +577,53 @@ fn take_due_layout_save(changed_ms: &AtomicU64, now_ms: u64, defer: bool) -> boo
     }
 }
 
-pub fn poll_surfaces<T>(
+#[derive(Default)]
+pub(crate) struct VirtualPanelHosts {
+    revision: u64,
+    hosts: BTreeMap<u32, VirtualPanelHost>,
+}
+
+struct VirtualPanelHost {
+    pc: Option<String>,
+    state: Arc<wayvr_ipc::frame::VirtualState>,
+}
+
+impl VirtualPanelHosts {
+    fn refresh<T>(
+        &mut self,
+        overlays: &mut crate::windowing::manager::OverlayWindowManager<T>,
+    ) -> bool {
+        let revision = crate::frame_host::virtual_host_revision();
+        if self.revision == revision {
+            return false;
+        }
+        let mut hosts = BTreeMap::new();
+        for (source, state) in crate::frame_host::virtual_states() {
+            if self
+                .hosts
+                .get(&source)
+                .is_none_or(|old| !Arc::ptr_eq(&old.state, &state))
+            {
+                for panel in &state.panels {
+                    if let Some(saved) = &panel.restore {
+                        let name = virtual_overlay_name(source, panel.surface, &panel.output_name);
+                        overlays.refresh_virtual_panel(&name, saved);
+                    }
+                }
+            }
+            let pc = crate::frame_hosts::identity_id(source);
+            hosts.insert(source, VirtualPanelHost { pc, state });
+        }
+        self.hosts = hosts;
+        self.revision = revision;
+        true
+    }
+}
+
+pub(crate) fn poll_surfaces<T>(
     app: &mut AppState,
     overlays: &mut crate::windowing::manager::OverlayWindowManager<T>,
+    virtual_hosts: &mut VirtualPanelHosts,
 ) {
     if !EMBEDDED.load(Ordering::Relaxed) {
         return;
@@ -742,22 +787,13 @@ pub fn poll_surfaces<T>(
             )));
         }
     }
-    let virtual_hosts: BTreeMap<_, _> = crate::frame_host::sources()
-        .into_iter()
-        .filter_map(|(source, _)| {
-            let state = crate::frame_host::virtual_state(source)?;
-            Some((source, (crate::frame_hosts::identity_id(source), state)))
-        })
-        .collect();
-    for (&source, (pc, state)) in &virtual_hosts {
-        for panel in &state.panels {
-            if let Some(saved) = &panel.restore {
-                let name = virtual_overlay_name(source, panel.surface, &panel.output_name);
-                overlays.refresh_virtual_panel(&name, saved);
+    let hosts_changed = virtual_hosts.refresh(overlays);
+    let restore_pending = overlays.take_virtual_restore_pending(app);
+    if hosts_changed || restore_pending {
+        for (&source, host) in &virtual_hosts.hosts {
+            if let Some(pc) = &host.pc {
+                overlays.restore_virtual_panels(source, pc, &host.state);
             }
-        }
-        if let Some(pc) = pc {
-            overlays.restore_virtual_panels(app, source, pc, state);
         }
     }
 
@@ -770,14 +806,19 @@ pub fn poll_surfaces<T>(
         // The stream and control messages can arrive in either order. Wait for
         // the descriptor before choosing which set and pose to spawn into.
         let (global, show_on_spawn, reference_long_edge) = if surface.virtual_panel {
-            let Some((pc, state)) = virtual_hosts.get(&source) else {
+            let Some(host) = virtual_hosts.hosts.get(&source) else {
                 continue;
             };
-            let Some(panel) = state.panels.iter().find(|panel| panel.surface == key as u32) else {
+            let Some(panel) = host
+                .state
+                .panels
+                .iter()
+                .find(|panel| panel.surface == key as u32)
+            else {
                 continue;
             };
             if let Some(saved) = &panel.restore {
-                let Some(pc) = pc else {
+                let Some(pc) = &host.pc else {
                     continue;
                 };
                 overlays.prepare_virtual_panel(
@@ -1042,9 +1083,9 @@ impl DesktopOverlay {
                 .and_then(|state| {
                     state
                         .panels
-                        .into_iter()
+                        .iter()
                         .find(|panel| panel.surface == id)
-                        .map(|panel| panel.title)
+                        .map(|panel| panel.title.clone())
                 })
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| connector.to_owned())

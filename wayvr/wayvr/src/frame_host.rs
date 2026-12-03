@@ -4,7 +4,10 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wayvr_ipc::{
@@ -45,7 +48,7 @@ struct Pc {
     sent_background: Option<bool>,
     sent_settings: Option<DesktopSettings>,
     capture: Option<CaptureStatus>,
-    virtual_state: Option<VirtualState>,
+    virtual_state: Option<Arc<VirtualState>>,
     virtual_targets: Option<VirtualTargets>,
     pending_resize_frames: BTreeMap<u32, ([u32; 2], u64)>,
     detach_preview: Option<DetachPlacement>,
@@ -77,6 +80,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     window_moves: Vec::new(),
     ipc: VecDeque::new(),
 });
+
+static VIRTUAL_HOST_REVISION: AtomicU64 = AtomicU64::new(0);
 
 /// Host state older than this is gone with its PC
 const FRESH: Duration = Duration::from_secs(3);
@@ -167,7 +172,10 @@ pub fn receive(source: u32, data: &[u8]) {
             }
         }
         HostMessage::Identity(identity) => {
-            crate::frame_hosts::identity(source, identity);
+            if crate::frame_hosts::identity(source, identity) {
+                VIRTUAL_HOST_REVISION.fetch_add(1, Ordering::Release);
+                crate::frame_shell::mark_virtual_layout_dirty();
+            }
             crate::frame_shell::bump_lobby_state();
         }
         HostMessage::CompositionSupported => {
@@ -234,14 +242,15 @@ pub fn receive(source: u32, data: &[u8]) {
                     .is_some_and(|prev| prev.capabilities.resize_panel);
             pc.pending_resize_frames
                 .retain(|surface, _| virtual_state.panels.iter().any(|p| p.surface == *surface));
-            if pc.virtual_state.as_ref() != Some(&virtual_state) {
+            if pc.virtual_state.as_deref() != Some(&virtual_state) {
                 if pc.virtual_state.as_ref().is_none_or(|old| {
                     old.panels != virtual_state.panels
                         || old.physical_monitors != virtual_state.physical_monitors
                 }) {
                     crate::frame_shell::mark_virtual_layout_dirty();
                 }
-                pc.virtual_state = Some(virtual_state);
+                pc.virtual_state = Some(Arc::new(virtual_state));
+                VIRTUAL_HOST_REVISION.fetch_add(1, Ordering::Release);
                 crate::frame_shell::bump_lobby_state();
             }
         }
@@ -378,9 +387,12 @@ pub fn disconnected(source: u32) {
     crate::frame_hosts::disconnected(source);
     let mut state = state();
     state.desktop_settings.remove(&source);
-    let Some(_pc) = state.pcs.remove(&source) else {
+    let Some(pc) = state.pcs.remove(&source) else {
         return;
     };
+    if pc.virtual_state.is_some() {
+        VIRTUAL_HOST_REVISION.fetch_add(1, Ordering::Release);
+    }
     if was_background {
         state.frames.clear();
     }
@@ -427,11 +439,23 @@ pub fn capture(source: u32) -> Option<CaptureStatus> {
     state().pcs.get(&source).and_then(|pc| pc.capture.clone())
 }
 
-pub fn virtual_state(source: u32) -> Option<VirtualState> {
+pub fn virtual_state(source: u32) -> Option<Arc<VirtualState>> {
     state()
         .pcs
         .get(&source)
         .and_then(|pc| pc.virtual_state.clone())
+}
+
+pub(crate) fn virtual_host_revision() -> u64 {
+    VIRTUAL_HOST_REVISION.load(Ordering::Acquire)
+}
+
+pub(crate) fn virtual_states() -> Vec<(u32, Arc<VirtualState>)> {
+    state()
+        .pcs
+        .iter()
+        .filter_map(|(&source, pc)| Some((source, pc.virtual_state.clone()?)))
+        .collect()
 }
 
 pub fn take_virtual_panel_events() -> Vec<VirtualPanelEvent> {
