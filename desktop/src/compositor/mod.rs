@@ -63,6 +63,7 @@ pub struct WorkspaceInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompositorEvent {
+    ConfigReloaded,
     MonitorLayoutChanged,
     WindowOpened,
     WindowClosed {
@@ -89,7 +90,10 @@ pub trait CompositorBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn session_id(&self) -> Option<&str>;
     fn list_monitors(&self) -> Result<Vec<MonitorGeometry>>;
-    fn list_windows(&self) -> Result<Vec<WindowInfo>>;
+    fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        self.list_windows_with_monitors(&self.list_monitors()?)
+    }
+    fn list_windows_with_monitors(&self, monitors: &[MonitorGeometry]) -> Result<Vec<WindowInfo>>;
     fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>>;
     fn create_headless_output(&self, name: &str) -> Result<()>;
     fn configure_outputs(&self, updates: &[wlr_output::OutputConfigUpdate]) -> Result<()>;

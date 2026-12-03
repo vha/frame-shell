@@ -241,6 +241,7 @@ struct Worker {
     last_detach_release: u64,
     next_detach_poll: std::time::Instant,
     last_fit_layout: Vec<MonitorGeometry>,
+    window_border: sizing::WindowBorder,
     next_resize_serial: u64,
 }
 
@@ -1099,6 +1100,10 @@ impl Worker {
 
     fn handle_event(&mut self, event: CompositorEvent) {
         match event {
+            CompositorEvent::ConfigReloaded => {
+                self.window_border = sizing::WindowBorder::default();
+                self.broadcast_state();
+            }
             CompositorEvent::MonitorLayoutChanged => self.broadcast_state(),
             CompositorEvent::WindowOpened => self.broadcast_targets(),
             CompositorEvent::WindowClosed { address } => {
@@ -1284,6 +1289,7 @@ fn run_worker(
         last_detach_release: 0,
         next_detach_poll: std::time::Instant::now(),
         last_fit_layout: Vec::new(),
+        window_border: sizing::WindowBorder::default(),
         next_resize_serial: 1,
     };
     worker.broadcast_state();

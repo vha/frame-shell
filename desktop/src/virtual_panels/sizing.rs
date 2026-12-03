@@ -12,13 +12,30 @@ use super::{
 };
 use crate::{
     capture::is_virtual_output_name,
-    compositor::{MonitorGeometry, WindowInfo, wlr_output::OutputConfigUpdate},
+    compositor::{CompositorBackend, MonitorGeometry, WindowInfo, wlr_output::OutputConfigUpdate},
     lock,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const FIT_DEBOUNCE: Duration = Duration::from_millis(450);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(super) struct WindowBorder(Option<(u32, Instant)>);
+
+impl WindowBorder {
+    pub(super) fn get(&mut self, backend: &dyn CompositorBackend) -> Result<u32> {
+        // Refresh occasionally in case the option changes without a reload event.
+        if let Some((size, expires_at)) = self.0
+            && Instant::now() < expires_at
+        {
+            return Ok(size);
+        }
+        let size = backend.window_border()?;
+        self.0 = Some((size, Instant::now() + Duration::from_secs(5)));
+        Ok(size)
+    }
+}
 
 pub(super) struct FitWindow {
     pub enabled: bool,
@@ -153,11 +170,13 @@ impl Worker {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let (Ok(windows), Ok(monitors), Ok(border)) = (
-            backend.list_windows(),
-            backend.list_monitors(),
-            backend.window_border(),
-        ) else {
+        let Ok(monitors) = backend.list_monitors() else {
+            return;
+        };
+        let Ok(windows) = backend.list_windows_with_monitors(&monitors) else {
+            return;
+        };
+        let Ok(border) = self.window_border.get(backend.as_ref()) else {
             return;
         };
         let layout_changed = monitors.len() != self.last_fit_layout.len()
@@ -309,12 +328,10 @@ impl Worker {
         else {
             return false;
         };
-        let (Ok(windows), Ok(monitors), Ok(cursor), Ok(border)) = (
-            backend.list_windows(),
-            backend.list_monitors(),
-            backend.cursor_position(),
-            backend.window_border(),
-        ) else {
+        let Ok(monitors) = backend.list_monitors() else {
+            return false;
+        };
+        let Ok(windows) = backend.list_windows_with_monitors(&monitors) else {
             return false;
         };
         let Some(window) = windows.iter().find(|w| &w.address == address) else {
@@ -335,6 +352,12 @@ impl Worker {
         {
             return false;
         }
+        let (Ok(cursor), Ok(border)) = (
+            backend.cursor_position(),
+            self.window_border.get(backend.as_ref()),
+        ) else {
+            return false;
+        };
         let Some(delta) = fit.movement.crossed(window, cursor, Instant::now()) else {
             return false;
         };

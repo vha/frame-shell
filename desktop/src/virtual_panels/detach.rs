@@ -239,7 +239,7 @@ impl Worker {
         self.detach = Some(gesture);
     }
 
-    fn detach_candidate(&self, gesture: &Gesture, cursor: [i32; 2]) -> Option<Creation> {
+    fn detach_candidate(&mut self, gesture: &Gesture, cursor: [i32; 2]) -> Option<Creation> {
         if Instant::now() >= gesture.deadline {
             return None;
         }
@@ -256,7 +256,7 @@ impl Worker {
         }
         let armed = gesture.preview.as_ref().map(|preview| preview.edge);
         let edge = drop_edge(&monitors, anchor, gesture.start, cursor, armed)?;
-        let current = backend.list_windows().ok()?.into_iter().find(|window| {
+        let current = backend.list_windows_with_monitors(&monitors).ok()?.into_iter().find(|window| {
             window.address == gesture.window.address
                 && !window.fullscreen
                 && !window.pinned
@@ -280,7 +280,7 @@ impl Worker {
         } else {
             current
         };
-        let border = backend.window_border().ok()?;
+        let border = self.window_border.get(backend.as_ref()).ok()?;
         // The new output has no reserved space and runs at scale 1.
         let mut new_monitor = anchor.clone();
         new_monitor.reserved = [0; 4];

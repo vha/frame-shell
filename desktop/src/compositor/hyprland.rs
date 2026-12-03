@@ -189,10 +189,9 @@ impl CompositorBackend for HyprlandBackend {
             .collect())
     }
 
-    fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-        let monitors = self.list_monitors()?;
-        let monitor_names: HashMap<i64, String> =
-            monitors.into_iter().map(|m| (m.id, m.name)).collect();
+    fn list_windows_with_monitors(&self, monitors: &[MonitorGeometry]) -> Result<Vec<WindowInfo>> {
+        let monitor_names: HashMap<i64, &str> =
+            monitors.iter().map(|m| (m.id, m.name.as_str())).collect();
         let json = self.request("j/clients")?;
         let raw: Vec<HyprClient> = serde_json::from_str(&json).context("Parse j/clients JSON")?;
         Ok(raw
@@ -202,8 +201,9 @@ impl CompositorBackend for HyprlandBackend {
                 let monitor_id = c.monitor.unwrap_or(-1);
                 let monitor_name = monitor_names
                     .get(&monitor_id)
-                    .cloned()
-                    .unwrap_or_default();
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned();
                 let app_id = if !c.class.is_empty() {
                     c.class
                 } else {
@@ -483,9 +483,8 @@ pub fn parse_socket2_line(line: &str) -> Option<CompositorEvent> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let (event, data) = trimmed.split_once(">>")?;
     match event {
-        "configreloaded" | "monitoradded" | "monitoraddedv2" => {
-            Some(CompositorEvent::MonitorLayoutChanged)
-        }
+        "configreloaded" => Some(CompositorEvent::ConfigReloaded),
+        "monitoradded" | "monitoraddedv2" => Some(CompositorEvent::MonitorLayoutChanged),
         "openwindow" => Some(CompositorEvent::WindowOpened),
         "closewindow" => {
             let address = normalize_window_address(data);
@@ -528,7 +527,7 @@ mod tests {
     fn parse_socket2_events() {
         assert_eq!(
             parse_socket2_line("configreloaded>>\n"),
-            Some(CompositorEvent::MonitorLayoutChanged)
+            Some(CompositorEvent::ConfigReloaded)
         );
         assert_eq!(
             parse_socket2_line("openwindow>>56384c00c620,1,editor,Untitled\n"),
