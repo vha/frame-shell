@@ -111,6 +111,7 @@ pub enum SpawnPos {
     Spread,
     /// Spawn relative to a different overlay
     Parent(OverlaySelector),
+    Detached(u32, u32, wayvr_ipc::virtual_panel::DetachPlacement),
 }
 
 pub enum GlobalChange {
@@ -136,6 +137,7 @@ pub enum OverlayTask {
     ShowDashboard,
     /// Saves the overlay layout (the frame shell, after overlays were moved)
     SaveLayout,
+    RestoreVirtualPanels(u32),
     ShowHide,
     CleanupOverlays(OverlayCategory),
     GlobalChange(GlobalChange),

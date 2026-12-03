@@ -239,7 +239,7 @@ impl OverlayWindowConfig {
         let Some(state) = self.active_state.as_ref() else {
             return false;
         };
-        let transform = state.transform;
+        let transform = self.surface_transform(state.transform);
         let curvature = state.curvature;
 
         let Some((_dist, local_pos)) = raycast_overlay(ray, &transform, curvature) else {
@@ -251,6 +251,10 @@ impl OverlayWindowConfig {
 
         let uv = interaction_transform.transform_point2(local_pos);
         (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y)
+    }
+
+    pub(crate) fn surface_transform(&self, pose: Affine3A) -> Affine3A {
+        pose * Affine3A::from_scale(glam::Vec3::splat(self.backend.surface_scale()))
     }
 
     fn auto_movement(&mut self, app: &mut AppState) {
@@ -344,18 +348,13 @@ impl OverlayWindowConfig {
             .saved_transform
             .unwrap_or(self.default_state.transform);
 
-        let parent_transform = match state.positioning {
-            Positioning::Floating | Positioning::FollowHead { .. } => app.input_state.hmd,
-            Positioning::FollowHand { hand, .. } => app.input_state.pointers[hand as usize].pose,
-            Positioning::Anchored => app.anchor,
-            Positioning::Static => {
-                if hard_reset {
-                    app.input_state.hmd
-                } else {
-                    Affine3A::IDENTITY
-                }
-            }
-        };
+        let parent_transform = reset_parent_transform(
+            state.positioning,
+            app.input_state.hmd,
+            app.input_state.pointers.each_ref().map(|p| p.pose),
+            app.anchor,
+            hard_reset,
+        );
 
         if hard_reset {
             state.saved_transform = None;
@@ -422,7 +421,9 @@ pub fn realign(transform: &mut Affine3A, hmd: &Affine3A, scale: f32, snap_angle:
         rotation = Mat3A::from_euler(EulerRot::YXZ, yaw, pitch, roll);
     }
 
-    transform.matrix3 = rotation.mul_scalar(scale);
+    if rotation.is_finite() {
+        transform.matrix3 = rotation.mul_scalar(scale);
+    }
 }
 
 pub fn scalar_scale(a: &Affine3A) -> f32 {
@@ -433,14 +434,50 @@ pub fn scalar_scale(a: &Affine3A) -> f32 {
         / 3.0
 }
 
-pub fn save_transform(state: &mut OverlayWindowState, app: &mut AppState) {
-    let parent_transform = match state.positioning {
-        Positioning::Floating => snap_upright(app.input_state.hmd, Vec3A::Y),
-        Positioning::FollowHead { .. } => app.input_state.hmd,
-        Positioning::FollowHand { hand, .. } => app.input_state.pointers[hand as usize].pose,
-        Positioning::Anchored => snap_upright(app.anchor, Vec3A::Y),
+fn reset_parent_transform(
+    positioning: Positioning,
+    hmd: Affine3A,
+    pointer_poses: [Affine3A; 2],
+    anchor: Affine3A,
+    hard_reset: bool,
+) -> Affine3A {
+    match positioning {
+        Positioning::Floating => snap_upright(hmd, Vec3A::Y),
+        Positioning::FollowHead { .. } => hmd,
+        Positioning::FollowHand { hand, .. } => pointer_poses[hand as usize],
+        Positioning::Anchored => anchor,
+        Positioning::Static => {
+            if hard_reset {
+                hmd
+            } else {
+                Affine3A::IDENTITY
+            }
+        }
+    }
+}
+
+fn save_parent_transform(
+    positioning: Positioning,
+    hmd: Affine3A,
+    pointer_poses: [Affine3A; 2],
+    anchor: Affine3A,
+) -> Affine3A {
+    match positioning {
+        Positioning::Floating => snap_upright(hmd, Vec3A::Y),
+        Positioning::FollowHead { .. } => hmd,
+        Positioning::FollowHand { hand, .. } => pointer_poses[hand as usize],
+        Positioning::Anchored => anchor,
         Positioning::Static => Affine3A::IDENTITY,
-    };
+    }
+}
+
+pub fn save_transform(state: &mut OverlayWindowState, app: &AppState) {
+    let parent_transform = save_parent_transform(
+        state.positioning,
+        app.input_state.hmd,
+        app.input_state.pointers.each_ref().map(|p| p.pose),
+        app.anchor,
+    );
 
     state.saved_transform = Some(parent_transform.inverse() * state.transform);
 }
@@ -470,4 +507,38 @@ pub fn spawn_transform_from_parent(
     let rotation = Quat::from_mat3a(&Mat3A::from_cols(x_axis, y_axis, z_axis));
 
     Affine3A::from_scale_rotation_translation(Vec3::ONE * child_scale, rotation, translation.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_and_anchored_round_trip_saved_transforms() {
+        let hmd = Affine3A::from_rotation_translation(
+            Quat::from_euler(EulerRot::YXZ, 0.4, 0.35, -0.2),
+            Vec3::new(0.3, 1.5, -0.2),
+        );
+        let anchor = Affine3A::from_rotation_translation(
+            Quat::from_euler(EulerRot::YXZ, -0.5, 0.25, 0.15),
+            Vec3::new(-0.4, 1.1, -1.2),
+        );
+        let pose = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.4),
+            Quat::from_euler(EulerRot::YXZ, 0.2, -0.15, 0.05),
+            Vec3::new(0.7, 1.25, -1.6),
+        );
+        let pointers = [Affine3A::IDENTITY, Affine3A::IDENTITY];
+
+        for positioning in [Positioning::Floating, Positioning::Anchored] {
+            let save_parent = save_parent_transform(positioning, hmd, pointers, anchor);
+            let reset_parent = reset_parent_transform(positioning, hmd, pointers, anchor, false);
+            let saved = save_parent.inverse() * pose;
+            let restored = reset_parent * saved;
+            assert!(
+                restored.abs_diff_eq(pose, 1e-5),
+                "{positioning:?} mismatch: {restored:?} vs {pose:?}"
+            );
+        }
+    }
 }

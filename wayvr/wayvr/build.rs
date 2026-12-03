@@ -7,6 +7,7 @@ const SHADERS: &[(&str, ShaderKind)] = &[
     ("color.frag", ShaderKind::Fragment),
     ("grid.frag", ShaderKind::Fragment),
     ("floor-grid.frag", ShaderKind::Fragment),
+    ("panel-outline.frag", ShaderKind::Fragment),
     ("floor-samples.vert", ShaderKind::Vertex),
     ("floor-samples.frag", ShaderKind::Fragment),
     ("screen.frag", ShaderKind::Fragment),

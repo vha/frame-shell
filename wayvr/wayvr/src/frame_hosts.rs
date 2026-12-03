@@ -174,6 +174,9 @@ pub fn for_source(source: u32) -> Option<Pc> {
         .find(|pc| pc.source == Some(source))
         .cloned()
 }
+pub fn identity_id(source: u32) -> Option<String> {
+    registry().identities.get(&source).map(|host| host.id.clone())
+}
 pub fn background_source() -> Option<u32> {
     registry().selected_source
 }

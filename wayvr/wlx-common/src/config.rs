@@ -203,6 +203,19 @@ pub struct SerializedWindowSet {
 
 	#[serde(default)]
 	pub hidden_overlays: SerializedWindowStates,
+
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub virtual_panels: Vec<SavedVirtualPanel>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedVirtualPanel {
+	pub pc: String,
+	pub panel: wayvr_ipc::frame::VirtualPanelRestore,
+	pub state: crate::windowing::OverlayWindowState,
+	pub visible: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reference_long_edge: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Eq, PartialEq, EnumString, VariantNames, AsRefStr)]
@@ -309,6 +322,9 @@ const fn def_max_height() -> u16 {
 
 #[derive(Deserialize, Serialize)]
 pub struct GeneralConfig {
+	#[serde(default = "def_true")]
+	pub restore_virtual_panels: bool,
+
 	#[serde(default = "def_theme_path")]
 	pub theme_path: Arc<str>,
 
@@ -468,7 +484,7 @@ pub struct GeneralConfig {
 	#[serde(default)]
 	pub space_gravity_floor_height: f32,
 
-	/// Estimate the floor height for 30 s after the shell starts
+	/// Estimate the floor height on startup when there is no saved calibration
 	#[serde(default = "def_true")]
 	pub floor_calibration_on_start: bool,
 

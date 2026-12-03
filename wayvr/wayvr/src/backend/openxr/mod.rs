@@ -24,11 +24,13 @@ use crate::{
             helpers::{ExtraExts, try_apply_chroma_key},
             lines::LinePool,
             overlay::OpenXrOverlayData,
+            panel_outline::PanelOutline,
             swapchain::SwapchainRetirementQueue,
         },
         task::{OpenXrTask, OverlayTask, TaskType},
     },
     config::{save_settings, save_state},
+    frame_shell::drag_edit::{PanelOutlineMode, PanelOutlineSpec},
     graphics::{GpuFutures, init_openxr_graphics},
     overlays::{toast::Toast, watch::WATCH_NAME},
     state::AppState,
@@ -44,6 +46,7 @@ mod input;
 mod lines;
 pub mod monado_state;
 mod overlay;
+mod panel_outline;
 mod playspace;
 mod skybox;
 mod swapchain;
@@ -160,6 +163,8 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         lines.allocate(&xr_state, &app)?,
         lines.allocate(&xr_state, &app)?,
     ];
+    let mut panel_outline = PanelOutline::new(&app)?;
+    let mut detach_preview_started: Option<Instant> = None;
 
     let watch_id = overlays.lookup(WATCH_NAME).unwrap(); // want panic
 
@@ -438,6 +443,24 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
                 app.input_state.hmd,
             );
         }
+        let panel_preview = crate::frame_shell::drag_edit::outline(&app, &mut overlays).or_else(|| {
+            let (source, preview) = crate::frame_host::detach_preview()?;
+            let started = *detach_preview_started.get_or_insert_with(Instant::now);
+            let (mut pose, dimensions) =
+                crate::frame_shell::detach_pose(&app, &overlays, source, &preview);
+            pose.translation += pose.z_axis.normalize_or_zero() * 0.006;
+            Some(PanelOutlineSpec {
+                pose,
+                dimensions,
+                mode: PanelOutlineMode::DetachPreview,
+                elapsed: started.elapsed().as_secs_f32(),
+                activity: 0.65,
+            })
+        });
+        if panel_preview.as_ref().is_none_or(|p| p.mode != PanelOutlineMode::DetachPreview) {
+            detach_preview_started = None;
+        }
+        panel_outline.update(&xr_state, &app, panel_preview)?;
 
         app.hid_provider.inner.commit();
 
@@ -515,6 +538,7 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         }
 
         lines.render(&app, &mut futures)?;
+        panel_outline.render(&app, &mut futures)?;
         frame_in_flight = futures.submit(&app.gfx)?;
         // End rendering
 
@@ -547,6 +571,9 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         for layer in lines.present(&xr_state)? {
             layers.push((0.0, layer));
         }
+        if let Some(layer) = panel_outline.present(&xr_state, app.input_state.hmd.translation)? {
+            layers.push(layer);
+        }
         // End layer composition
 
         // Begin layer submit
@@ -570,8 +597,12 @@ pub fn openxr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         // End layer submit
 
         app.tick();
-        crate::frame_shell::poll_surfaces(&mut app);
+        crate::frame_shell::poll_surfaces(&mut app, &mut overlays);
         crate::frame_shell::poll_desktop_visibility(&overlays);
+        crate::frame_shell::poll_window_moves(&app, &mut overlays);
+        if app.panel_drag.is_none() {
+            crate::frame_shell::poll_virtual_layout(&overlays);
+        }
         app.tasks.retrieve_due(&mut due_tasks);
         while let Some(task) = due_tasks.pop_front() {
             match task {
