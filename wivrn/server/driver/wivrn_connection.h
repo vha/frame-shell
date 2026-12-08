@@ -24,10 +24,13 @@
 #include "wivrn_sockets.h"
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <system_error>
 
 namespace wivrn
@@ -61,9 +64,16 @@ private:
 	void init(std::stop_token stop_token, std::function<void()> tick = []() {});
 
 public:
+	static constexpr std::chrono::seconds default_receive_timeout{15};
+
 	wivrn_connection(std::stop_token stop_token, encryption_state state, std::string pin, TCP && tcp);
 	wivrn_connection(const wivrn_connection &) = delete;
 	wivrn_connection & operator=(const wivrn_connection &) = delete;
+
+	void reset_receive_timeout()
+	{
+		last_received = std::chrono::steady_clock::now();
+	}
 
 	bool has_stream() const
 	{
@@ -120,7 +130,7 @@ public:
 	}
 
 	template <typename T>
-	int poll(T && visitor, int timeout)
+	int poll(T && visitor, int timeout, std::chrono::steady_clock::duration receive_timeout = default_receive_timeout)
 	{
 		pollfd fds[3] = {};
 		fds[0].events = POLLIN;
@@ -130,18 +140,26 @@ public:
 		fds[2].fd = wivrn_ipc_socket_monado->get_fd();
 		fds[2].events = POLLIN;
 
+		bool received_from_headset = false;
+
 		while (auto packet = stream.receive_pending()) {
 			last_received = std::chrono::steady_clock::now();
+			received_from_headset = true;
 			std::visit(std::forward<T>(visitor), std::move(*packet));
 		}
 		while (auto packet = control.receive_pending()) {
-			if (not stream) last_received = std::chrono::steady_clock::now();
+			last_received = std::chrono::steady_clock::now();
+			received_from_headset = true;
 			std::visit(std::forward<T>(visitor), std::move(*packet));
 		}
 
 		int r = ::poll(fds, std::size(fds), timeout);
 		if (r < 0)
+		{
+			if (errno == EINTR)
+				return 0;
 			throw std::system_error(errno, std::system_category());
+		}
 
 		// UDP reports ICMP errors (e.g. a stray port-unreachable): transient, a dead path shows as silence instead
 		if (fds[0].revents & POLLERR)
@@ -162,17 +180,23 @@ public:
 		if (fds[0].revents & POLLIN)
 		{
 			auto packet = stream.receive();
-			if (packet) last_received = std::chrono::steady_clock::now();
 			if (packet)
+			{
+				last_received = std::chrono::steady_clock::now();
+				received_from_headset = true;
 				std::visit(std::forward<T>(visitor), std::move(*packet));
+			}
 		}
 
 		if (fds[1].revents & POLLIN)
 		{
 			auto packet = control.receive();
-			if (packet and not stream) last_received = std::chrono::steady_clock::now();
 			if (packet)
+			{
+				last_received = std::chrono::steady_clock::now();
+				received_from_headset = true;
 				std::visit(std::forward<T>(visitor), std::move(*packet));
+			}
 		}
 
 		if (fds[2].revents & POLLIN)
@@ -181,8 +205,21 @@ public:
 			if (packet)
 				std::visit(std::forward<T>(visitor), std::move(*packet));
 		}
-		if (std::chrono::steady_clock::now() - last_received > std::chrono::seconds(1))
-			throw std::runtime_error("Nothing received from the headset for a second");
+		if (not received_from_headset and std::chrono::steady_clock::now() - last_received > receive_timeout)
+		{
+			// Re-check without blocking so a thread stall or slow handler isn't mistaken for headset silence.
+			pollfd check[2] = {};
+			check[0] = {.fd = stream.get_fd(), .events = POLLIN};
+			check[1] = {.fd = control.get_fd(), .events = POLLIN};
+			int ready = ::poll(check, std::size(check), 0);
+			if (ready < 0 and errno == EINTR)
+				return r;
+			if (ready > 0 and ((check[0].revents & POLLIN) or (check[1].revents & POLLIN)))
+				return r;
+			throw std::runtime_error("Nothing received from the headset for " +
+			                         std::to_string(std::chrono::duration_cast<std::chrono::seconds>(receive_timeout).count()) +
+			                         " seconds");
+		}
 		return r;
 	}
 };

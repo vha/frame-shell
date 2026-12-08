@@ -326,43 +326,56 @@ void video_encoder::resend(const from_headset::video_nack & nack)
 
 void video_encoder::SendData(std::span<uint8_t> data, bool end_of_frame, bool control)
 {
-	std::lock_guard lock(mutex);
-	if (frame_data.empty())
+	std::vector<to_headset::video_shard> shards;
+	wivrn_session * session = nullptr;
+	bool use_control = false;
+	uint64_t trace_frame_index = 0;
 	{
-		wivrn::trace::cpu_begin(wivrn::trace::cpu_track::network, stream_idx, frame_index, "SendData");
-		frame_info.timing_info.send_begin = clock.to_headset(os_monotonic_get_ns());
-	}
-	if (video_dump)
-		video_dump.write((char *)data.data(), data.size());
-	frame_data.insert(frame_data.end(), data.begin(), data.end());
-	frame_control |= control;
-	if (not end_of_frame)
-		return;
+		std::lock_guard lock(mutex);
+		if (frame_data.empty())
+		{
+			wivrn::trace::cpu_begin(wivrn::trace::cpu_track::network, stream_idx, frame_index, "SendData");
+			frame_info.timing_info.send_begin = clock.to_headset(os_monotonic_get_ns());
+		}
+		if (video_dump)
+			video_dump.write((char *)data.data(), data.size());
+		frame_data.insert(frame_data.end(), data.begin(), data.end());
+		frame_control |= control;
+		if (not end_of_frame)
+			return;
 
-	frame_info.timing_info.send_end = clock.to_headset(os_monotonic_get_ns());
-	if (not frame_info.timing_info.encode_end)
-		frame_info.timing_info.encode_end = frame_info.timing_info.send_end;
-	serialization_packet metadata;
-	metadata.serialize(frame_info);
-	std::vector<uint8_t> bytes;
-	bytes.reserve(serialized_size(frame_info) + frame_data.size());
-	for (auto span: (std::vector<std::span<uint8_t>> &)metadata)
-		bytes.insert(bytes.end(), span.begin(), span.end());
-	bytes.insert(bytes.end(), frame_data.begin(), frame_data.end());
-	for (auto & shard: recovery.frame(stream_idx, generation, frame_index, bytes, frame_control ? 0 : fec_percent))
+		frame_info.timing_info.send_end = clock.to_headset(os_monotonic_get_ns());
+		if (not frame_info.timing_info.encode_end)
+			frame_info.timing_info.encode_end = frame_info.timing_info.send_end;
+		serialization_packet metadata;
+		metadata.serialize(frame_info);
+		std::vector<uint8_t> bytes;
+		bytes.reserve(serialized_size(frame_info) + frame_data.size());
+		for (auto span: (std::vector<std::span<uint8_t>> &)metadata)
+			bytes.insert(bytes.end(), span.begin(), span.end());
+		bytes.insert(bytes.end(), frame_data.begin(), frame_data.end());
+		use_control = frame_control;
+		session = cnx;
+		trace_frame_index = frame_index;
+		shards = recovery.frame(stream_idx, generation, frame_index, bytes, use_control ? 0 : fec_percent);
+	}
+	if (session)
 	{
-		try
+		for (auto & shard: shards)
 		{
-			if (frame_control)
-				cnx->send_control(std::move(shard));
-			else
-				cnx->send_stream(std::move(shard));
-		}
-		catch (const std::system_error &)
-		{
+			try
+			{
+				if (use_control)
+					session->send_control(std::move(shard));
+				else
+					session->send_stream(std::move(shard));
+			}
+			catch (const std::system_error &)
+			{
+			}
 		}
 	}
-	wivrn::trace::cpu_end(wivrn::trace::cpu_track::network, stream_idx, frame_index, "SendData");
+	wivrn::trace::cpu_end(wivrn::trace::cpu_track::network, stream_idx, trace_frame_index, "SendData");
 }
 
 } // namespace wivrn

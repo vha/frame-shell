@@ -26,6 +26,7 @@
 #include "utils/i18n.h"
 #include "wivrn_packets.h"
 #include <arpa/inet.h>
+#include <cerrno>
 #include <ifaddrs.h>
 #include <linux/ipv6.h>
 #include <net/if.h>
@@ -102,7 +103,11 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
 			auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout_abs - std::chrono::steady_clock::now());
 			int r = ::poll(&fds, 1, std::max<int>(ms.count(), 100));
 			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
 				throw std::system_error(errno, std::system_category());
+			}
 
 			if (r > 0 && (fds.revents & POLLIN))
 			{

@@ -22,6 +22,7 @@
 #include "crypto.h"
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
+#include <cerrno>
 #include <chrono>
 #include <poll.h>
 
@@ -91,7 +92,11 @@ public:
 
 		int r = ::poll(fds, std::size(fds), timeout.count());
 		if (r < 0)
+		{
+			if (errno == EINTR)
+				return 0;
 			throw std::system_error(errno, std::system_category());
+		}
 
 		// UDP reports ICMP errors (e.g. a stray port-unreachable): transient, a dead path shows as silence instead
 		if (fds[0].revents & POLLERR)

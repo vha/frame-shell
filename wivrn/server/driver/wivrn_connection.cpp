@@ -122,7 +122,11 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 			// Make sure tick() is called at least every 100ms
 			int r = ::poll(fds, std::size(fds), 100);
 			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
 				throw std::system_error(errno, std::system_category());
+			}
 
 			if (allow_stream_socket and (fds[0].revents & (POLLHUP | POLLERR)))
 				throw std::runtime_error("Error on stream socket");
@@ -312,7 +316,11 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::poll_contro
 
 	int r = ::poll(&fds, 1, timeout);
 	if (r < 0)
+	{
+		if (errno == EINTR)
+			return {};
 		throw std::system_error(errno, std::system_category());
+	}
 
 	if (r > 0 && (fds.revents & POLLIN))
 	{

@@ -557,10 +557,13 @@ void video_encoder_va::present_image(vk::Image y_cbcr, vk::SemaphoreSubmitInfo, 
 	                       *in[slot].fence);
 }
 
-void video_encoder_va::push_frame(bool idr, uint8_t slot)
+bool video_encoder_va::push_frame(bool idr, uint8_t slot)
 {
 	if (vk.device.waitForFences(*in[slot].fence, true, 1'000'000'000) == vk::Result::eTimeout)
-		throw std::runtime_error("timeout");
+	{
+		U_LOG_E("Timeout on stream %d", stream_idx);
+		return false;
+	}
 
 	if (auto s = ts_pool.collect(slot))
 	{
@@ -579,5 +582,6 @@ void video_encoder_va::push_frame(bool idr, uint8_t slot)
 	{
 		throw std::system_error(err, av_error_category(), "avcodec_send_frame failed");
 	}
+	return true;
 }
 } // namespace wivrn
