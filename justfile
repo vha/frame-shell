@@ -19,7 +19,7 @@ all:
 # Build the headset shell and deploy it
 headset: build-headset deploy
 
-# Build the PC server (host services and WiVRn server) into out/host; FRAME_HOST_MONADO overrides its runtime
+# Build the PC server and wayvrctl into out/host; FRAME_HOST_MONADO overrides its runtime
 build-host:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -32,6 +32,7 @@ build-host:
         --manifest-path "{{root}}/desktop/Cargo.toml" --target-dir "{{root}}/out/desktop"
     nix eval --json "{{root}}#server.cmakeFlags" "${nix_flags[@]}" > "{{host_build}}/cmake-flags.json"
     nix develop "{{root}}" "${nix_flags[@]}" --command just --justfile "{{justfile()}}" _compile-host
+    nix build "{{root}}#wayvrctl" "${nix_flags[@]}" --out-link "{{host_build}}/wayvrctl"
 
 # In nix develop: the WiVRn server and the development runtime manifest
 _compile-host:

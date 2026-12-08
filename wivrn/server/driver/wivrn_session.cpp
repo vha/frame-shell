@@ -397,6 +397,7 @@ void wivrn_session::stop()
 {
 	net_thread = std::jthread();
 	desktop.reset();
+	app_list_thread = std::jthread();
 	worker_thread = std::jthread();
 }
 
@@ -419,6 +420,7 @@ void wivrn_session::request_stop()
 	}
 
 	net_thread.request_stop();
+	app_list_thread.request_stop();
 	worker_thread.request_stop();
 	ipc_server_stop(mnd_ipc_server);
 }
@@ -436,6 +438,11 @@ void wivrn_session::pause_session()
 
 	// pause session components
 
+	app_list_thread = std::jthread();
+	{
+		std::lock_guard lock(app_list_mutex);
+		pending_app_list.reset();
+	}
 	worker_thread = std::jthread();
 	offset_est.reset();
 
@@ -481,6 +488,8 @@ void wivrn_session::resume_session()
 
 	compositor.resume();
 
+	app_list_thread = std::jthread([this](std::stop_token stop) { return run_app_list(stop); });
+
 	(*this)(from_headset::get_application_list{
 	        .language = get_info().language,
 	        .country = get_info().country,
@@ -502,6 +511,7 @@ void wivrn_session::resume_session()
 	}
 	update_client_states(true, true);
 	hmd.update_presence(true, os_monotonic_get_ns());
+	connection->reset_receive_timeout();
 }
 
 clock_offset wivrn_session::get_offset()
@@ -962,59 +972,93 @@ void wivrn_session::operator()(from_headset::stream_tab_changed && event)
 
 void wivrn_session::operator()(from_headset::get_application_list && request)
 {
-	to_headset::application_list response{
-	        .language = std::move(request.language),
-	        .country = std::move(request.country),
-	        .variant = std::move(request.variant),
-	};
-
-	auto apps = list_applications();
-
-	// Most recently played first, then by name
-	std::vector<std::pair<std::string, application>> sorted(apps.begin(), apps.end());
-	std::ranges::sort(sorted, [](const auto & a, const auto & b) {
-		if (a.second.last_played != b.second.last_played)
-			return a.second.last_played > b.second.last_played;
-		return a.second.name.at("") < b.second.name.at("");
-	});
-
-	for (const auto & [id, app]: sorted)
 	{
-		response.applications.emplace_back(
-		        std::move(id),
-		        // FIXME: use locale
-		        app.name.at(""));
+		std::lock_guard lock(app_list_mutex);
+		pending_app_list = std::move(request);
 	}
-	send_control(std::move(response));
+	app_list_cv.notify_one();
+}
 
-	for (const auto & [id, app]: apps)
+void wivrn_session::run_app_list(std::stop_token stop)
+{
+	while (not stop.stop_requested())
 	{
-		if (app.icon_path)
+		from_headset::get_application_list request;
 		{
-			try
-			{
-				const auto & icons = load_icon(*app.icon_path);
+			std::unique_lock lock(app_list_mutex);
+			if (not app_list_cv.wait(lock, stop, [this] { return pending_app_list.has_value(); }))
+				return;
+			request = std::move(*pending_app_list);
+			pending_app_list.reset();
+		}
 
-				if (icons.empty())
+		try
+		{
+			to_headset::application_list response{
+			        .language = std::move(request.language),
+			        .country = std::move(request.country),
+			        .variant = std::move(request.variant),
+			};
+
+			auto apps = list_applications();
+			if (stop.stop_requested())
+				return;
+
+			// Most recently played first, then by name
+			std::vector<std::pair<std::string, application>> sorted(apps.begin(), apps.end());
+			std::ranges::sort(sorted, [](const auto & a, const auto & b) {
+				if (a.second.last_played != b.second.last_played)
+					return a.second.last_played > b.second.last_played;
+				return a.second.name.at("") < b.second.name.at("");
+			});
+
+			for (const auto & [id, app]: sorted)
+			{
+				response.applications.emplace_back(
+				        id,
+				        // FIXME: use locale
+				        app.name.at(""));
+			}
+			send_control(std::move(response));
+
+			for (const auto & [id, app]: apps)
+			{
+				if (stop.stop_requested())
+					return;
+				if (not app.icon_path)
 					continue;
 
-				const auto & largest_icon = std::ranges::max(icons, [](const wivrn::icon & a, const wivrn::icon & b) {
-					if (a.bpp < b.bpp)
-						return true;
-					if (a.bpp > b.bpp)
-						return false;
-					return a.width * a.height < b.width * b.height;
-				});
+				std::vector<std::byte> png_data;
+				try
+				{
+					const auto & icons = load_icon(*app.icon_path);
+					if (icons.empty())
+						continue;
+
+					const auto & largest_icon = std::ranges::max(icons, [](const wivrn::icon & a, const wivrn::icon & b) {
+						if (a.bpp < b.bpp)
+							return true;
+						if (a.bpp > b.bpp)
+							return false;
+						return a.width * a.height < b.width * b.height;
+					});
+					png_data = largest_icon.png_data;
+				}
+				catch (const std::exception & e)
+				{
+					U_LOG_W("Error loading icon %s: %s", app.icon_path->c_str(), e.what());
+					continue;
+				}
 
 				send_control(to_headset::application_icon{
 				        .id = id,
-				        .image = largest_icon.png_data,
+				        .image = std::move(png_data),
 				});
 			}
-			catch (std::exception & e)
-			{
-				U_LOG_W("Error loading icon %s: %s", app.icon_path->c_str(), e.what());
-			}
+		}
+		catch (const std::exception & e)
+		{
+			U_LOG_W("Exception while sending application list: %s", e.what());
 		}
 	}
 }

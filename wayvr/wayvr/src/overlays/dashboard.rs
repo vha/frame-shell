@@ -395,11 +395,26 @@ impl DashInterface<AppState> for DashInterfaceLive {
         data.gfx.enumerate_devices()
     }
 
-    fn wivrn_state(&mut self, _: &mut AppState) -> Option<(u64, String, String)> {
-        crate::frame_shell::dashboard_state()
+    fn wivrn_state(&mut self, app: &mut AppState) -> Option<(u64, String, String)> {
+        crate::frame_shell::dashboard_state(app.session.config.restore_virtual_panels)
     }
 
-    fn wivrn_command(&mut self, _: &mut AppState, command: &str) {
+    fn wivrn_command(&mut self, app: &mut AppState, command: &str) {
+        if let Some(source) = command
+            .strip_prefix("virtual_restore ")
+            .and_then(|source| source.parse().ok())
+        {
+            app.tasks.enqueue(TaskType::Overlay(OverlayTask::RestoreVirtualPanels(source)));
+            return;
+        }
+        if let Some(flag) = command.strip_prefix("virtual_auto_restore ") {
+            app.session.config.restore_virtual_panels = flag == "1";
+            if let Err(error) = save_settings(&app.session.config) {
+                log::error!("Could not save virtual panel restoration setting: {error:#}");
+            }
+            crate::frame_shell::bump_lobby_state();
+            return;
+        }
         crate::frame_shell::send_command(command);
     }
 

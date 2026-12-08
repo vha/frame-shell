@@ -150,9 +150,9 @@ void scenes::stream::process_packets()
                 for (auto & event: frame_shell::take_input(shell_source)) {
                     if (hid_forwarding) network_session->send_control(from_headset::shell_input{event.kind, event.code, event.x, event.y, event.surface});
                 }
-                // The PC ends a session after a second without packets on the stream socket; tracking sends them
+                // The PC ends a session after 15 seconds without packets from the headset; tracking sends them
                 // while active
-                if (auto now = std::chrono::steady_clock::now(); not video_active and now - standby_keepalive > std::chrono::milliseconds(250)) {
+                if (auto now = std::chrono::steady_clock::now(); (not video_active or not tracking_thread) and now - standby_keepalive > std::chrono::milliseconds(250)) {
                     standby_keepalive = now;
                     network_session->send_stream(from_headset::link_settings{
                             .fec_percent = uint8_t(std::min<uint32_t>(pc_settings().fec_percent, 50)),

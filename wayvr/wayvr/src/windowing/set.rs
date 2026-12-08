@@ -1,6 +1,8 @@
 use slotmap::SecondaryMap;
 use std::sync::Arc;
-use wlx_common::{astr_containers::AStrMap, windowing::OverlayWindowState};
+use wlx_common::{
+    astr_containers::AStrMap, config::SavedVirtualPanel, windowing::OverlayWindowState,
+};
 
 use crate::windowing::OverlayID;
 
@@ -14,4 +16,6 @@ pub struct OverlayWindowSet {
 
     /// overlays that have not been seen since startup
     pub(super) inactive_overlays: AStrMap<OverlayWindowState>,
+
+    pub(super) virtual_panels: Vec<SavedVirtualPanel>,
 }

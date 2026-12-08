@@ -24,13 +24,7 @@ pub fn shift_world<OverlayData>(
     let correction = after.inverse() * before;
     *anchor = correction * *anchor;
 
-    overlays.values_mut().for_each(|overlay| {
-        let Some(state) = overlay.config.active_state.as_mut() else {
-            return;
-        };
-        state.transform = correction * state.transform;
-        overlay.config.dirty = true;
-    });
+    overlays.shift_world_transforms(&correction);
 }
 
 pub struct SpaceGravityUpdateResult {

@@ -88,7 +88,8 @@ std::optional<wivrn::video_encoder::data> video_encoder_ffmpeg::encode(uint8_t s
 	int err;
 	{
 		wivrn::trace::scope trace_send_recv(wivrn::trace::cpu_track::encoder, stream_idx, frame_index, "avcodec_send+receive");
-		push_frame(is_idr, slot);
+		if (not push_frame(is_idr, slot))
+			return {};
 		err = avcodec_receive_packet(encoder_ctx.get(), enc_pkt.get());
 	}
 	if (err == 0)

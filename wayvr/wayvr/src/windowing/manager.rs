@@ -42,6 +42,9 @@ use crate::{
     },
 };
 
+mod virtual_panels;
+use virtual_panels::VirtualPanels;
+
 pub const MAX_OVERLAY_SETS: usize = 6;
 pub const GLOBAL_SET: &str = "global";
 
@@ -57,12 +60,18 @@ pub struct OverlayWindowManager<T> {
     restore_set: usize,
     /// Screens rendered passively while the current set is hidden.
     passive_overlays: SecondaryMap<OverlayID, ()>,
+    /// Whether `app.anchor` has been placed in stage space at least once.
+    anchor_initialized: bool,
+    /// Overlays whose stashed `OverlayWindowState::transform` holds a live stage pose
+    /// from this session (unlike freshly deserialized states whose `transform` is `IDENTITY`).
+    placed_overlays: SecondaryMap<OverlayID, ()>,
     anchor_local: Affine3A,
     watch_id: OverlayID,
     keyboard_id: OverlayID,
     edit_mode: bool,
     dropped_overlays: VecDeque<OverlayWindowData<T>>,
     initialized: bool,
+    virtual_panels: VirtualPanels,
 }
 
 impl<T> OverlayWindowManager<T>
@@ -76,6 +85,8 @@ where
             current_set: Some(0),
             restore_set: 0,
             passive_overlays: SecondaryMap::new(),
+            anchor_initialized: false,
+            placed_overlays: SecondaryMap::new(),
             sets: vec![OverlayWindowSet::default()],
             global_set: OverlayWindowSet::default(),
             anchor_local: Affine3A::from_translation(Vec3::NEG_Z),
@@ -84,6 +95,7 @@ where
             edit_mode: false,
             dropped_overlays: VecDeque::with_capacity(8),
             initialized: false,
+            virtual_panels: VirtualPanels::default(),
         };
 
         if headless {
@@ -213,7 +225,7 @@ where
                 self.switch_or_toggle_set(app, set);
             }
             OverlayTask::SwitchSet(maybe_set) => {
-                self.switch_to_set(app, maybe_set, false);
+                self.switch_requested_set(app, maybe_set);
             }
             OverlayTask::ResetOverlay(sel) => {
                 if let Some(o) = self.mut_by_selector(&sel) {
@@ -258,24 +270,37 @@ where
 
                 if let Some(active_state) = o.config.active_state.take() {
                     log::debug!("{}: toggle off", o.config.name);
+                    if self.initialized {
+                        self.placed_overlays.insert(id, ());
+                    }
 
                     parent_set
                         .hidden_overlays
                         .arc_set(o.config.name.clone(), active_state);
                 } else if let Some(state) = parent_set.hidden_overlays.arc_rm(&o.config.name) {
+                    let had_live_transform = self.placed_overlays.contains_key(id);
                     let o = &mut self.overlays[id];
                     log::debug!("{}: toggle on", o.config.name);
                     o.config.dirty = true;
                     o.config.active_state = Some(state);
-                    o.config.reset(app, false);
+                    if !had_live_transform {
+                        o.config.reset(app, false);
+                        if crate::frame_shell::is_virtual_overlay_name(&o.config.name) {
+                            crate::frame_shell::mark_virtual_layout_dirty();
+                        }
+                    }
                 } else {
                     // no saved state
                     o.config.activate(app, true);
                 }
                 self.visible_overlays_changed(app)?;
                 if crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
-                    self.persist_layout(app);
-                    save_state(&app.session.config)?;
+                    if app.panel_drag.is_some() {
+                        crate::frame_shell::mark_layout_save_pending();
+                    } else {
+                        self.persist_layout(app);
+                        save_state(&app.session.config)?;
+                    }
                 }
             }
             OverlayTask::ToggleKeepVisibleWhenHidden(sel) => {
@@ -285,10 +310,17 @@ where
                 self.set_edit_mode(!self.edit_mode, app)?;
             }
             OverlayTask::SaveLayout => {
-                self.persist_layout(app);
-                if let Err(e) = save_state(&app.session.config) {
-                    log::error!("Could not save state: {e:?}");
+                if app.panel_drag.is_some() {
+                    crate::frame_shell::mark_layout_save_pending();
+                } else {
+                    self.persist_layout(app);
+                    if let Err(e) = save_state(&app.session.config) {
+                        log::error!("Could not save state: {e:?}");
+                    }
                 }
+            }
+            OverlayTask::RestoreVirtualPanels(source) => {
+                self.request_virtual_restore(app, source);
             }
             OverlayTask::ShowDashboard => {
                 if let Some(overlay) =
@@ -585,19 +617,20 @@ impl<T> OverlayWindowManager<T> {
             false
         };
 
+        self.capture_virtual_panels();
         for set in &self.sets {
             let mut overlays: HashMap<_, _> = set
                 .overlays
                 .iter()
                 .filter_map(|(k, v)| {
                     let n = self.overlays.get(k).map(|o| o.config.name.clone())?;
-                    Some((n, v.clone()))
+                    (!crate::frame_shell::is_virtual_overlay_name(&n)).then_some((n, v.clone()))
                 })
                 .collect();
 
             // overlays that we haven't seen since startup (e.g. wayvr apps)
             for (k, o) in &set.inactive_overlays {
-                if !overlays.contains_key(k) {
+                if !crate::frame_shell::is_virtual_overlay_name(k) && !overlays.contains_key(k) {
                     overlays.insert(k.clone(), o.clone());
                 }
             }
@@ -605,7 +638,10 @@ impl<T> OverlayWindowManager<T> {
             let hidden_overlays: HashMap<_, _> = set
                 .hidden_overlays
                 .iter()
-                .filter(|(k, _)| !overlays.contains_key(k.as_ref()))
+                .filter(|(k, _)| {
+                    !crate::frame_shell::is_virtual_overlay_name(k)
+                        && !overlays.contains_key(k.as_ref())
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
 
@@ -613,6 +649,7 @@ impl<T> OverlayWindowManager<T> {
                 name: set.name.clone(),
                 overlays,
                 hidden_overlays,
+                virtual_panels: set.virtual_panels.clone(),
             };
             app.session.config.sets.push(serialized);
         }
@@ -628,10 +665,16 @@ impl<T> OverlayWindowManager<T> {
 
         // serialize global set into `sets` with key GLOBAL_SET
         // overlays: active states + inactive states; hidden_overlays: explicitly toggled off
-        let mut global_overlays: HashMap<_, _> =
-            self.global_set.inactive_overlays.iter().cloned().collect();
+        let mut global_overlays: HashMap<_, _> = self
+            .global_set
+            .inactive_overlays
+            .iter()
+            .filter(|(k, _)| !crate::frame_shell::is_virtual_overlay_name(k))
+            .cloned()
+            .collect();
         for o in self.overlays.values() {
             if o.config.global
+                && !crate::frame_shell::is_virtual_overlay_name(&o.config.name)
                 && let Some(state) = &o.config.active_state
             {
                 global_overlays.insert(o.config.name.clone(), state.clone());
@@ -641,17 +684,28 @@ impl<T> OverlayWindowManager<T> {
             .global_set
             .hidden_overlays
             .iter()
-            .filter(|(k, _)| !global_overlays.contains_key(k.as_ref()))
+            .filter(|(k, _)| {
+                !crate::frame_shell::is_virtual_overlay_name(k)
+                    && !global_overlays.contains_key(k.as_ref())
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         app.session.config.sets.push(SerializedWindowSet {
             name: GLOBAL_SET.into(),
             overlays: global_overlays,
             hidden_overlays: global_hidden,
+            virtual_panels: self.global_set.virtual_panels.clone(),
         });
 
         // BackendAttrib
+        app.session
+            .config
+            .attribs
+            .retain(|(key, _)| !crate::frame_shell::is_virtual_overlay_name(key));
         for o in self.overlays.values() {
+            if crate::frame_shell::is_virtual_overlay_name(&o.config.name) {
+                continue;
+            }
             let attrs: Vec<_> = SAVED_ATTRIBS
                 .iter()
                 .filter_map(|a| o.config.backend.get_attrib(*a))
@@ -682,6 +736,7 @@ impl<T> OverlayWindowManager<T> {
         }
 
         self.sets.clear();
+        self.placed_overlays.clear();
         self.sets.reserve(app.session.config.sets.len());
 
         for (i, s) in app.session.config.sets.iter().enumerate() {
@@ -715,6 +770,7 @@ impl<T> OverlayWindowManager<T> {
                 overlays,
                 inactive_overlays,
                 hidden_overlays,
+                virtual_panels: s.virtual_panels.clone(),
             });
         }
 
@@ -758,6 +814,7 @@ impl<T> OverlayWindowManager<T> {
             self.global_set.overlays = overlays;
             self.global_set.inactive_overlays = inactive_overlays;
             self.global_set.hidden_overlays = hidden_overlays;
+            self.global_set.virtual_panels = global_s.virtual_panels;
         } else {
             for (name, ows) in app.session.config.global_set.clone() {
                 let mut ows = ows.clone();
@@ -930,6 +987,7 @@ impl<T> OverlayWindowManager<T> {
         };
 
         let ret_val = self.overlays.remove(id);
+        self.placed_overlays.remove(id);
         let internal = ret_val.as_ref().is_some_and(|o| {
             matches!(
                 o.config.category,
@@ -984,6 +1042,52 @@ impl<T> OverlayWindowManager<T> {
             .iter()
             .find(|(_, v)| v.config.name.as_ref() == name)
             .map(|(k, _)| k)
+    }
+
+    /// Returns the overlay's current 3D transform whether currently visible or stashed in a set.
+    pub fn overlay_transform(&self, name: &str) -> Option<Affine3A> {
+        let id = self.lookup(name)?;
+        let overlay = self.overlays.get(id)?;
+        if let Some(state) = &overlay.config.active_state {
+            return Some(state.transform);
+        }
+        for set in std::iter::once(&self.global_set).chain(self.sets.iter()) {
+            if let Some(state) = set.overlays.get(id) {
+                return Some(state.transform);
+            }
+            if let Some(state) = set.hidden_overlays.arc_get(name) {
+                return Some(state.transform);
+            }
+            if let Some(state) = set.inactive_overlays.arc_get(name) {
+                return Some(state.transform);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn restore_overlay_transform(&mut self, id: OverlayID, transform: Affine3A) {
+        let Some(overlay) = self.overlays.get_mut(id) else {
+            return;
+        };
+        if let Some(state) = &mut overlay.config.active_state {
+            state.transform = transform;
+            overlay.config.dirty = true;
+            return;
+        }
+        let name = overlay.config.name.clone();
+        let set = if overlay.config.global {
+            &mut self.global_set
+        } else {
+            &mut self.sets[self.restore_set]
+        };
+        if let Some(state) = set.overlays.get_mut(id) {
+            state.transform = transform;
+        }
+        for states in [&mut set.hidden_overlays, &mut set.inactive_overlays] {
+            if let Some((_, state)) = states.iter_mut().find(|(key, _)| key == &name) {
+                state.transform = transform;
+            }
+        }
     }
 
     pub fn add(&mut self, overlay: OverlayWindowData<T>, app: &mut AppState) -> OverlayID {
@@ -1083,6 +1187,17 @@ impl<T> OverlayWindowManager<T> {
             SpawnPos::Parent(parent) => {
                 let _ = self.offset_spawn_from_parent(app, oid, &parent);
             }
+            SpawnPos::Detached(source, surface, placement) => {
+                let (pose, _) = crate::frame_shell::detach_pose(app, self, source, &placement);
+                crate::frame_shell::remember_detach(self, source, surface, placement, pose.translation);
+                let config = &mut self.overlays[oid].config;
+                if let Some(state) = config.active_state.as_mut() {
+                    state.transform = pose;
+                    save_transform(state, app);
+                }
+                config.dirty = true;
+                crate::frame_shell::layout_changed();
+            }
         }
     }
 
@@ -1143,7 +1258,18 @@ impl<T> OverlayWindowManager<T> {
             Some(set)
         };
 
-        self.switch_to_set(app, new_set, false);
+        self.switch_requested_set(app, new_set);
+    }
+
+    fn switch_requested_set(&mut self, app: &mut AppState, set: Option<usize>) {
+        let previous = self.current_set;
+        self.switch_to_set(app, set, true);
+        if self.current_set != previous && crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
+            crate::frame_shell::mark_layout_save_pending();
+            if self.current_set.is_some() {
+                crate::frame_shell::mark_virtual_layout_dirty();
+            }
+        }
     }
 
     fn toggle_keep_visible_when_hidden(
@@ -1235,12 +1361,16 @@ impl<T> OverlayWindowManager<T> {
         if new_set == self.current_set || new_set.is_some_and(|x| x >= self.sets.len()) {
             return;
         }
+        crate::frame_shell::drag_edit::cancel(app, self);
 
         if let Some(current_set) = self.current_set.as_ref() {
             let ws = &mut self.sets[*current_set];
             for (id, data) in self.overlays.iter_mut().filter(|(_, d)| !d.config.global) {
                 if let Some(state) = data.config.active_state.take() {
                     log::debug!("{}: active_state → ws{}", data.config.name, current_set);
+                    if self.initialized {
+                        self.placed_overlays.insert(id, ());
+                    }
                     let keep_visible = keep_screens_visible
                         && matches!(data.config.category, OverlayCategory::Screen)
                         && state.keep_visible_when_hidden;
@@ -1263,13 +1393,22 @@ impl<T> OverlayWindowManager<T> {
             }
             self.passive_overlays.clear();
 
+            if self.initialized && !self.anchor_initialized {
+                let hmd = snap_upright(app.input_state.hmd, Vec3A::Y);
+                app.anchor = hmd * self.anchor_local;
+                self.anchor_initialized = true;
+            }
+
             let ws = &mut self.sets[new_set];
             for (id, data) in self.overlays.iter_mut().filter(|(_, d)| !d.config.global) {
                 if let Some(state) = ws.overlays.remove(id) {
                     log::debug!("{}: ws{} → active_state", data.config.name, new_set);
+                    let had_live_transform = self.placed_overlays.contains_key(id);
                     data.config.active_state = Some(state);
-                    if !keep_transforms {
+                    if should_reset_on_restore(keep_transforms, had_live_transform) {
                         data.config.reset(app, false);
+                    } else {
+                        data.config.dirty = true;
                     }
                 }
             }
@@ -1293,11 +1432,15 @@ impl<T> OverlayWindowManager<T> {
 
     pub fn show_hide(&mut self, app: &mut AppState) {
         if self.current_set.is_none() {
-            let restore_in_place = !self.passive_overlays.is_empty();
+            let restore_in_place = should_restore_in_place(
+                self.anchor_initialized,
+                !self.passive_overlays.is_empty(),
+            );
 
             if !restore_in_place {
                 let hmd = snap_upright(app.input_state.hmd, Vec3A::Y);
                 app.anchor = hmd * self.anchor_local;
+                self.anchor_initialized = true;
             }
 
             self.switch_to_set(app, Some(self.restore_set), restore_in_place);
@@ -1392,6 +1535,9 @@ impl<T> OverlayWindowManager<T> {
     }
 
     fn sets_changed(&mut self, app: &mut AppState) {
+        if crate::frame_shell::EMBEDDED.load(Ordering::Relaxed) {
+            crate::frame_shell::mark_layout_save_pending();
+        }
         let len = self.sets.len();
         for id in [self.watch_id, self.keyboard_id] {
             if let Some(o) = self.mut_by_id(id) {
@@ -1414,5 +1560,62 @@ impl<T> OverlayWindowManager<T> {
         }
 
         Ok(())
+    }
+
+    /// Applies a stage-space world correction to both active overlays and any stashed
+    /// overlays whose transforms are already in stage space.
+    pub fn shift_world_transforms(&mut self, correction: &Affine3A) {
+        for overlay in self.overlays.values_mut() {
+            if let Some(state) = overlay.config.active_state.as_mut() {
+                state.transform = *correction * state.transform;
+                overlay.config.dirty = true;
+            }
+        }
+        for set in std::iter::once(&mut self.global_set).chain(self.sets.iter_mut()) {
+            for (id, state) in &mut set.overlays {
+                if self.placed_overlays.contains_key(id) {
+                    state.transform = *correction * state.transform;
+                }
+            }
+            for (name, state) in &mut set.hidden_overlays {
+                if self
+                    .overlays
+                    .iter()
+                    .any(|(id, o)| o.config.name == *name && self.placed_overlays.contains_key(id))
+                {
+                    state.transform = *correction * state.transform;
+                }
+            }
+        }
+    }
+}
+
+const fn should_restore_in_place(anchor_initialized: bool, has_passive_overlays: bool) -> bool {
+    anchor_initialized || has_passive_overlays
+}
+
+const fn should_reset_on_restore(keep_transforms: bool, had_live_transform: bool) -> bool {
+    !(keep_transforms && had_live_transform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_decision_initializes_once_then_preserves_live_transforms() {
+        // First show at startup initializes anchor and places deserialized overlays.
+        assert!(!should_restore_in_place(false, false));
+        assert!(should_reset_on_restore(false, false));
+
+        // Subsequent hide/show preserves live transforms once placed in stage space.
+        assert!(should_restore_in_place(true, false));
+        assert!(!should_reset_on_restore(true, true));
+
+        // Newly loaded/unplaced overlays still run initial placement even when anchor is kept.
+        assert!(should_reset_on_restore(true, false));
+
+        // Passive overlays also trigger in-place restoration.
+        assert!(should_restore_in_place(false, true));
     }
 }

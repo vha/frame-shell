@@ -18,6 +18,7 @@
  */
 
 #include "wivrn_sockets.h"
+#include <cerrno>
 #include <poll.h>
 
 #include "crypto.h"
@@ -152,9 +153,9 @@ void wivrn::UDP::set_tos(int tos)
 
 void wivrn::TCP::init()
 {
-	int timeout_ms = 1000;
+	int timeout_ms = 15000;
 	setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
-	timeval send_timeout{.tv_sec = 1};
+	timeval send_timeout{.tv_sec = 15};
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
 	int nodelay = 1;
 	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0)
@@ -175,6 +176,12 @@ wivrn::TCP::TCP(int fd)
 
 namespace
 {
+bool is_transient_udp_send_error(int err)
+{
+	return err == ECONNREFUSED or err == EAGAIN or err == EWOULDBLOCK or err == ENOBUFS or err == ENOMEM or
+	       err == EINTR or err == EHOSTUNREACH or err == ENETUNREACH;
+}
+
 void connect_tcp(int fd, const sockaddr * address, socklen_t size)
 {
 	int flags = fcntl(fd, F_GETFL);
@@ -264,12 +271,22 @@ std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_
 	sockaddr_in6 addr;
 	socklen_t addrlen = sizeof(addr);
 
-	ssize_t peeked = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, (sockaddr *)&addr, &addrlen);
+	ssize_t peeked;
+	do
+	{
+		addrlen = sizeof(addr);
+		peeked = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, (sockaddr *)&addr, &addrlen);
+	} while (peeked < 0 and errno == EINTR);
 	if (peeked < 0)
 		throw std::system_error{errno, std::generic_category()};
 
 	auto buffer = std::make_shared_for_overwrite<uint8_t[]>(peeked);
-	ssize_t received = recvfrom(fd, buffer.get(), peeked, 0, (sockaddr *)&addr, &addrlen);
+	ssize_t received;
+	do
+	{
+		addrlen = sizeof(addr);
+		received = recvfrom(fd, buffer.get(), peeked, 0, (sockaddr *)&addr, &addrlen);
+	} while (received < 0 and errno == EINTR);
 	if (received < 0)
 		throw std::system_error{errno, std::generic_category()};
 
@@ -339,7 +356,7 @@ wivrn::deserialization_packet wivrn::UDP::receive_raw()
 	int received = recvmmsg(fd, mmsgs.data(), num_messages, MSG_DONTWAIT, nullptr);
 
 	// An ICMP error instead of a datagram: nothing to read
-	if (received < 0 and (errno == ECONNREFUSED or errno == EAGAIN))
+	if (received < 0 and (errno == ECONNREFUSED or errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR))
 		return {};
 	if (received < 0)
 		throw std::system_error{errno, std::generic_category()};
@@ -405,8 +422,8 @@ size_t wivrn::UDP::send_raw(serialization_packet && packet)
 
 	if (ssize_t sent = ::writev(fd, iovecs.data(), iovecs.size()); sent >= 0)
 		return sent;
-	// An ICMP error about an earlier datagram: this one is lost, the socket is fine
-	if (errno == ECONNREFUSED)
+	// An ICMP error about an earlier datagram or transient queue pressure: this one is lost, the socket is fine
+	if (is_transient_udp_send_error(errno))
 		return 0;
 	throw std::system_error{errno, std::generic_category()};
 }
@@ -464,8 +481,12 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 	}
 
 	// sendmmsg may not send all messages, just consider them as lost for UDP
-	if (sendmmsg(fd, mmsgs.data(), mmsgs.size(), 0) < 0 and errno != ECONNREFUSED)
+	if (sendmmsg(fd, mmsgs.data(), mmsgs.size(), 0) < 0)
+	{
+		if (is_transient_udp_send_error(errno))
+			return 0;
 		throw std::system_error{errno, std::generic_category()};
+	}
 	return sent;
 }
 
@@ -503,19 +524,24 @@ wivrn::deserialization_packet wivrn::TCP::receive_raw()
 		ssize_t received_size = recv(fd, &*data.end(), capacity_left, MSG_DONTWAIT);
 
 		if (received_size < 0)
-			throw std::system_error{errno, std::generic_category()};
-
-		if (received_size == 0)
-			throw socket_shutdown{};
-
-		if (decrypter)
 		{
-			std::span<uint8_t> received_data{&*data.end(), (size_t)received_size};
-			decrypter.decrypt_in_place(received_data);
+			if (errno != EAGAIN and errno != EWOULDBLOCK and errno != EINTR)
+				throw std::system_error{errno, std::generic_category()};
 		}
+		else
+		{
+			if (received_size == 0)
+				throw socket_shutdown{};
 
-		data = std::span(data.data(), data.size() + received_size);
-		capacity_left -= received_size;
+			if (decrypter)
+			{
+				std::span<uint8_t> received_data{&*data.end(), (size_t)received_size};
+				decrypter.decrypt_in_place(received_data);
+			}
+
+			data = std::span(data.data(), data.size() + received_size);
+			capacity_left -= received_size;
+		}
 	}
 
 	if (data.size_bytes() < sizeof(uint32_t))
@@ -591,7 +617,11 @@ size_t wivrn::TCP::send_raw(serialization_packet && packet)
 			throw socket_shutdown{};
 
 		if (sent < 0)
+		{
+			if (errno == EINTR)
+				continue;
 			throw std::system_error{errno, std::generic_category()};
+		}
 
 		total_sent += sent;
 
@@ -665,7 +695,11 @@ size_t wivrn::TCP::send_many_raw(std::span<serialization_packet> packets)
 			throw socket_shutdown{};
 
 		if (sent < 0)
+		{
+			if (errno == EINTR)
+				continue;
 			throw std::system_error{errno, std::generic_category()};
+		}
 
 		total_sent += sent;
 

@@ -43,6 +43,7 @@
 #include "wivrn_uinput.h"
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_system.h"
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -124,6 +125,10 @@ class wivrn_session : public xrt_system_devices
 
 	std::jthread net_thread;
 	std::jthread worker_thread;
+	std::mutex app_list_mutex;
+	std::condition_variable_any app_list_cv;
+	std::optional<from_headset::get_application_list> pending_app_list;
+	std::jthread app_list_thread;
 	std::unique_ptr<desktop_link<wivrn_session>> desktop;
 	std::unique_ptr<eye_osc> eye_osc_sender;
 
@@ -255,6 +260,7 @@ public:
 private:
 	void run_net(std::stop_token stop);
 	void run_worker(std::stop_token stop);
+	void run_app_list(std::stop_token stop);
 	void reconnect(std::stop_token stop);
 
 	void pause_session();

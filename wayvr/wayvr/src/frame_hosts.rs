@@ -174,6 +174,9 @@ pub fn for_source(source: u32) -> Option<Pc> {
         .find(|pc| pc.source == Some(source))
         .cloned()
 }
+pub fn identity_id(source: u32) -> Option<String> {
+    registry().identities.get(&source).map(|host| host.id.clone())
+}
 pub fn background_source() -> Option<u32> {
     registry().selected_source
 }
@@ -239,10 +242,15 @@ pub fn disconnected(source: u32) {
 }
 
 /// The connected server's own identity, which a manual address doesn't have until it connects
-pub fn identity(source: u32, identity: HostIdentity) {
+pub fn identity(source: u32, identity: HostIdentity) -> bool {
     let mut registry = registry();
+    let changed = registry
+        .identities
+        .get(&source)
+        .is_none_or(|previous| previous.id != identity.id);
     registry.identities.insert(source, identity);
     registry.rebuild();
+    changed
 }
 
 /// Registers a connected PC's monitor and gives its screen key
